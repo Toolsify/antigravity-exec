@@ -1,0 +1,444 @@
+#!/bin/sh
+# Portions derived from cxe. Copyright (c) 2026 Toolsify. MIT license.
+set -eu
+repo=$1
+agye=$repo/bin/agye
+tests=$repo/tests
+fake=$HOME/fake
+stdout=$HOME/wrapper.out
+stderr=$HOME/wrapper.err
+expected=$HOME/expected
+run_id=0
+
+pass() { printf 'ok - %s\n' "$*"; }
+fail() {
+    printf 'FAILED: %s\n' "$*" >&2
+    if test -f "$stderr"; then cat "$stderr" >&2; fi
+    exit 1
+}
+new_run() {
+    run_id=$((run_id + 1))
+    out="$HOME/run $run_id"
+}
+run() {
+    "$agye" --out-dir "$out" "$@" >"$stdout" 2>"$stderr"
+}
+status_is() {
+    wanted=$1
+    shift
+    actual=0
+    "$@" || actual=$?
+    test "$actual" -eq "$wanted" || fail "expected exit $wanted, got $actual"
+}
+verify_run() {
+    /usr/bin/perl -I "$tests" -MAgyeTest=verify_run -e 'verify_run(@ARGV)' -- "$out" "$@"
+}
+call_count() {
+    wc -l <"$fake/calls" | tr -d ' '
+}
+usage() {
+    new_run
+    before=$(call_count)
+    status_is 64 run "$@"
+    grep -q '^agye:' "$stderr" || fail 'usage diagnostic lacks agye: prefix'
+    test ! -s "$stdout" && test ! -e "$out" || fail 'usage error printed argv or created artifacts'
+    test "$(call_count)" -eq "$before" || fail 'usage error invoked fake agy'
+}
+args_are() {
+    /usr/bin/perl -I "$tests" -MAgyeTest=read_bytes -MJSON::PP=decode_json -e '
+        my ($fake, $out, $prompt, $duration, $sandbox, $model, $effort, @native) = @ARGV;
+        my @actual = split /\0/, read_bytes("$fake/argv"), -1;
+        my @expected = ("-p=$prompt", "--output-format", "json", "--print-timeout", $duration);
+        push @expected, ("--model", $model) if length $model;
+        push @expected, ("--effort", $effort) if length $effort;
+        push @expected, ("--sandbox", "--mode", $sandbox, "--settings");
+        my $settings_bytes = $actual[@expected] // die "missing --settings argument\n";
+        my $settings = decode_json($settings_bytes);
+        my @deny = ("command(git push*)", "command(ssh*)", "command(scp*)", "command(sudo*)");
+        push @deny, ("write(*)", "edit(*)") if $sandbox eq "plan";
+        my $rules = $settings->{permissions}{deny};
+        die "wrong sandbox permissions\n" unless ref($rules) eq "ARRAY"
+            && join("\0", sort @$rules) eq join("\0", sort @deny);
+        push @expected, ($settings_bytes, @native);
+        die "fake agy argv mismatch\n" unless read_bytes("$fake/argv") eq join("\0", @expected, "");
+        $expected[0] = "-p=<task.md>";
+        die "saved cmd.txt mismatch\n" unless read_bytes("$out/cmd.txt") eq join("\n", "agy", @expected, "");
+        die "saved task.md mismatch\n" unless read_bytes("$out/task.md") eq $prompt;
+    ' -- "$fake" "$out" "$@"
+}
+
+case "$HOME" in
+    /tmp/agye-tests-*|/private/tmp/agye-tests-*) ;;
+    *) fail 'must run with the temporary HOME from tests/run.sh' ;;
+esac
+test "$PATH" = "$HOME/bin:/usr/bin:/bin" && test "$(command -v agy)" = "$HOME/bin/agy" &&
+    cmp -s "$HOME/bin/agy" "$tests/fake-agy" || fail 'PATH does not contain the isolated fake agy'
+: > "$fake/calls"
+
+new_run
+run 'minimal task'
+args_are 'minimal task' 45m plan '' ''
+verify_run 0
+printf 'models\nprint\n' >"$expected"
+cmp "$expected" "$fake/calls" || fail 'expected precheck followed by main command'
+printf 'models\0' >"$expected"
+cmp "$expected" "$fake/models.argv" || fail 'unexpected precheck argv'
+test ! -s "$fake/stdin" && test ! -s "$fake/models.stdin" || fail 'agy phase received wrapper stdin'
+printf 'fake model list\nfake diagnostic\n' >"$expected"
+cmp "$expected" "$out/stderr.log" || fail 'stderr.log lacks precheck output followed by agy diagnostics'
+cmp "$fake/result" "$out/result.json" || fail 'result.json changed fake agy stdout'
+printf 'agye: out-dir: %s\nagye: exit 0; last: %s/last.txt\n' "$out" "$out" >"$expected"
+cmp "$expected" "$stderr" && test ! -s "$stdout" || fail 'unexpected non-TTY success summary'
+pass 'default run prechecks login, uses ro and 45m, and writes an exact success envelope and event'
+
+new_run
+run -m gemini-example -e unlisted --sandbox ws --timeout 1h30m task -- --add-dir 'native path' --agent=name
+args_are task 1h30m auto gemini-example unlisted --add-dir 'native path' --agent=name
+verify_run 0
+pass 'explicit model, effort, workspace sandbox, duration and native arguments reach agy in order'
+
+printf '%s\n\377\n\n' '-leading prompt $HOME `uname` quote: "' >'task input'
+prompt=$(cat 'task input'; printf '@')
+prompt=${prompt%@}
+native_bytes=$(printf 'path\200')
+native_lines=$(printf 'first\nsecond')
+mkdir 'nested dir'
+new_run
+run --cd 'nested dir' --task-file 'task input' -- --add-dir "$native_bytes" --agent "$native_lines" --log-file ''
+args_are "$prompt" 45m plan '' '' --add-dir "$native_bytes" --agent "$native_lines" --log-file ''
+verify_run 0
+printf %s "$HOME/work/nested dir" >"$expected"
+cmp "$expected" "$fake/cwd" && cmp "$expected" "$fake/models.cwd" || fail 'one agy phase used the wrong cwd'
+if grep -Fq 'leading prompt' "$out/events.jsonl"; then fail 'events exposed prompt text'; fi
+pass 'task-file preserves leading dash, newlines and non-UTF-8 bytes and native argv boundaries under -C'
+
+new_run
+run 'two words' '--dry-run' tail -- --add-dir 'another path'
+args_are 'two words --dry-run tail' 45m plan '' '' --add-dir 'another path'
+verify_run 0
+new_run
+run <'task input'
+args_are "$prompt" 45m plan '' ''
+verify_run 0
+test ! -s "$fake/stdin" && test ! -s "$fake/models.stdin" || fail 'wrapper did not consume stdin itself'
+new_run
+printf '\013\014' >"$expected"
+run <"$expected"
+args_are "$(cat "$expected")" 45m plan '' ''
+verify_run 0
+pass 'first positional word ends wrapper option parsing and stdin capture preserves the prompt bytes'
+
+new_run
+run --timeout 500ms -m example 'unique prompt text' -- --agent 'two words'
+verify_run 0
+args_are 'unique prompt text' 500ms plan example '' --agent 'two words'
+cp "$out/cmd.txt" "$expected"
+new_run
+before=$(call_count)
+(PATH=/usr/bin:/bin run --dry-run --timeout 500ms -m example 'unique prompt text' -- --agent 'two words')
+cmp "$expected" "$stdout" && test ! -s "$stderr" || fail 'dry-run did not show the final placeholder argv'
+test ! -e "$out" && test "$(call_count)" -eq "$before" || fail 'dry-run created artifacts or invoked agy'
+(PATH=/usr/bin:/bin run --help)
+grep -iq 'usage:.*agye' "$stdout" || fail 'help did not show usage'
+test ! -e "$out" && test "$(call_count)" -eq "$before" || fail 'help created artifacts or invoked agy'
+pass 'dry-run and help work without agy and create no artifacts'
+
+usage --unknown
+grep -Fq -- '--unknown' "$stderr" || fail 'unknown option diagnostic lacks spelling'
+for option in -m --model -e --effort -C --cd --sandbox --task-file --out-dir --timeout; do usage "$option"; done
+usage --sandbox yolo task
+usage --task-file ''
+usage --out-dir '' task
+usage --cd '' task
+usage --task-file 'task input' extra words
+usage --task-file 'missing task'
+usage -C 'missing dir' task
+usage --dry-run --cd 'task input' task
+pass 'unknown, missing, invalid and conflicting options fail with exit 64 before agy starts'
+
+for option in -p --print --prompt --prompt-interactive -i --output-format --input-format \
+    --print-timeout --sandbox --mode --settings --dangerously-skip-permissions \
+    -c --continue --conversation -r --resume; do
+    for spelling in "$option" "$option=value"; do
+        usage task -- --agent example "$spelling"
+        grep -Fq -- "$option" "$stderr" && grep -Eiq 'manag|reserv|control' "$stderr" ||
+            fail "blacklist diagnostic lacks the managed option $spelling"
+    done
+done
+usage --dry-run task -- --settings='{}'
+pass 'all reserved native options and their equals spellings are rejected, including on dry-run'
+
+for model in hidden-Claude example-SONNET example-opus example-FaBlE; do
+    usage --model "$model" task
+done
+(AGYE_MODEL=example-sonnet usage task)
+(AGYE_ALLOW_CLAUDE=true usage -m example-fable task)
+usage task -- --model example-claude
+usage task -- --model=example-opus
+new_run
+(AGYE_ALLOW_CLAUDE=1 AGYE_MODEL=example-sonnet run task)
+args_are task 45m plan example-sonnet ''
+verify_run 0
+new_run
+run task -- --model=gemini-native
+args_are task 45m plan '' '' --model=gemini-native
+verify_run 0
+pass 'restricted model names are rejected case-insensitively unless AGYE_ALLOW_CLAUDE=1'
+
+printf '\r\n \t' >'blank task'
+printf 'a\000b\n' >'nul task'
+/usr/bin/perl -e 'print "a" x (128 * 1024 + 1)' >'oversize task'
+usage ''
+usage "$(cat 'blank task')"
+usage --task-file 'blank task'
+usage --task-file 'nul task'
+usage --task-file 'oversize task'
+before=$(call_count)
+for prompt_file in /dev/null 'blank task' 'nul task' 'oversize task'; do
+    new_run
+    status_is 64 run <"$prompt_file"
+    verify_run 64 status
+done
+test "$(call_count)" -eq "$before" || fail 'invalid prompts invoked fake agy'
+pass 'empty, ASCII-blank, NUL and over-128-KiB prompts fail with exit 64 before login precheck'
+
+for duration in 30 1m30 garbage 1e3s 0.4 '1h 2m' 5d 10SEC; do usage --timeout "$duration" task; done
+(AGYE_TIMEOUT=forever usage task)
+new_run
+(AGYE_TIMEOUT=30s run task)
+args_are task 30s plan '' ''
+verify_run 0
+pass 'Go-style duration strings are accepted verbatim and malformed CLI and environment values exit 64'
+
+new_run
+mkdir "$out"
+chmod 0755 "$out"
+run task
+verify_run 0
+/usr/bin/perl -e '
+    my %expected = map { $_ => 1 } qw(task.md cmd.txt result.json events.jsonl last.txt stderr.log exit.code);
+    my $out = shift;
+    die "wrong directory permissions\n" unless ((lstat $out)[2] & 07777) == 0700;
+    opendir my $dir, $out or die "$out: $!\n";
+    for my $name (readdir $dir) {
+        next if $name eq "." || $name eq "..";
+        die "unexpected artifact $name\n" unless delete $expected{$name};
+        my $mode = (lstat "$out/$name")[2];
+        die "wrong artifact type or mode for $name\n" unless defined $mode && ($mode & 0177777) == 0100600;
+    }
+    die "missing artifacts: " . join(", ", sort keys %expected) . "\n" if %expected;
+' "$out"
+pass 'an empty existing out-dir becomes 0700 and contains exactly seven regular 0600 artifacts'
+
+before=$(call_count)
+new_run
+mkdir "$out"
+chmod 0755 "$out"
+printf 'keep this\n' >"$out/notes"
+status_is 64 run task
+grep -Fq '0755' "$stderr" || fail 'open-directory diagnostic omits mode'
+test ! -e "$out/task.md" && test "$(cat "$out/notes")" = 'keep this' || fail 'open directory was changed'
+test "$(call_count)" -eq "$before" || fail 'open directory rejection invoked fake agy'
+chmod 0700 "$out"
+run task
+verify_run 0
+test "$(cat "$out/notes")" = 'keep this' || fail 'private directory file changed'
+pass 'nonempty open out-dir is refused and nonempty private out-dir preserves existing unrelated files'
+
+before=$(call_count)
+new_run
+mkdir "$HOME/symlink-target"
+ln -s "$HOME/symlink-target" "$out"
+status_is 64 run task
+test -z "$(ls -A "$HOME/symlink-target")" || fail 'out-dir symlink was followed'
+new_run
+printf 'keep this\n' >"$out"
+status_is 64 run task
+test "$(cat "$out")" = 'keep this' || fail 'regular out-dir was changed'
+for name in task.md cmd.txt result.json events.jsonl last.txt stderr.log exit.code; do
+    new_run
+    mkdir -m 0700 "$out"
+    printf 'keep this\n' >"$out/$name"
+    status_is 64 run task
+    test "$(ls -A "$out")" = "$name" && test "$(cat "$out/$name")" = 'keep this' || fail "overwrote $name"
+done
+new_run
+mkdir -m 0700 "$out"
+ln -s "$HOME/absent-target" "$out/task.md"
+status_is 64 run task
+test -L "$out/task.md" && test ! -e "$HOME/absent-target" || fail 'followed an existing artifact symlink'
+test "$(call_count)" -eq "$before" || fail 'out-dir rejection invoked fake agy'
+pass 'non-directories, out-dir symlinks and all existing reserved artifact names are rejected with exit 64'
+
+before=$(call_count)
+new_run
+(FAKE_MODELS=unauth status_is 69 run task)
+verify_run 69 precheck
+grep -Fxq "agye: not signed in to agy; run 'agy' interactively to sign in" "$stderr" || fail 'missing sign-in instruction'
+printf 'Error: Please sign in\nfake models diagnostic\n' >"$expected"
+cmp "$expected" "$out/stderr.log" && test ! -s "$out/last.txt" && test ! -s "$out/result.json" || fail 'misrouted failed precheck output'
+test "$(call_count)" -eq "$((before + 1))" && test "$(tail -n 1 "$fake/calls")" = models || fail 'login failure invoked main agy'
+new_run
+(PATH=/usr/bin:/bin status_is 127 run task)
+verify_run 127 precheck
+grep -Fxq "agye: not signed in to agy; run 'agy' interactively to sign in" "$stderr" || fail 'missing sign-in instruction when agy is missing'
+test "$(call_count)" -eq "$((before + 1))" || fail 'missing agy path ran fake agy'
+test ! -s "$out/result.json" && test ! -s "$out/last.txt" || fail 'missing agy created a response'
+pass 'login refusal and missing agy write one precheck failure, return 69 or 127, and never run main agy'
+
+for result in status error response missing-status missing-response structured-response structured-error \
+    numeric-response invalid empty array multiple; do
+    case "$result" in
+        invalid|empty|array|multiple) reason=parse ;;
+        *) reason=status ;;
+    esac
+    new_run
+    (FAKE_RESULT=$result status_is 70 run task)
+    verify_run 70 "$reason"
+    cmp "$fake/result" "$out/result.json" || fail "$result altered the raw result.json"
+    /usr/bin/perl -I "$tests" -MAgyeTest=read_bytes -MJSON::PP -e '
+        my $env = eval { JSON::PP->new->allow_bignum->decode(read_bytes("$ARGV[0]/result.json")) };
+        my $response = ref($env) eq "HASH" && !ref($env->{response}) ? ($env->{response} // "") : "";
+        die "wrong last.txt for failed envelope\n" unless read_bytes("$ARGV[0]/last.txt") eq $response;
+    ' "$out"
+    pass "failed envelope ($result) records one $reason event and exits 70"
+done
+
+for status in success OK cOmPlEtEd done; do
+    new_run
+    (FAKE_STATUS=$status FAKE_RESULT=missing-error run task)
+    verify_run 0
+done
+new_run
+(AGYE_OK_STATUS=custom,finished FAKE_STATUS=FiNiShEd run task)
+verify_run 0
+new_run
+(AGYE_OK_STATUS=custom,finished status_is 70 run task)
+verify_run 70 status
+pass 'default success statuses ignore case, missing error is allowed, and status override replaces the set'
+
+for raw in 1 2 63 64 70 139; do
+    mapped=$raw
+    if test "$raw" -gt 63; then mapped=70; fi
+    new_run
+    (FAKE_EXIT=$raw status_is "$mapped" run task)
+    verify_run "$mapped" exit "$raw"
+    printf 'fake answer\n' >"$expected"
+    cmp "$expected" "$out/last.txt" || fail 'numeric exit lost the envelope response'
+    pass "agy process exit $raw maps to $mapped and is preserved in one exit event"
+done
+
+failure_tail_is() {
+    tail_label=$1
+    shift
+    printf 'agye: exit 3; last: %s/last.txt\nagye: stderr tail:%s\n' "$out" "$tail_label" >"$expected"
+    printf '%s\n' "$@" >>"$expected"
+    sed -n '/^agye: exit /,$p' "$stderr" | cmp "$expected" - || fail 'unexpected failure stderr tail'
+}
+new_run
+diagnostic=$(printf 'color\033[31m\r\377\302\233\342\200\256\t中文\nlast')
+(FAKE_EXIT=3 FAKE_STDERR="$diagnostic" status_is 3 run task)
+verify_run 3 exit 3
+failure_tail_is '' 'fake model list' "$(printf 'color?[31m????\t中文')" last
+printf 'fake model list\n%s' "$diagnostic" >"$expected"
+cmp "$expected" "$out/stderr.log" && test ! -s "$stdout" || fail 'display tail changed raw output or leaked to stdout'
+pass 'stderr tail sanitizes controls and invalid UTF-8 without changing stderr.log'
+
+new_run
+diagnostic=$(/usr/bin/perl -e 'print "line $_\n" for 1..12')
+(FAKE_EXIT=3 FAKE_STDERR="$diagnostic" status_is 3 run task)
+verify_run 3 exit 3
+failure_tail_is ' (truncated)' 'line 3' 'line 4' 'line 5' 'line 6' 'line 7' 'line 8' 'line 9' 'line 10' 'line 11' 'line 12'
+new_run
+diagnostic=$(/usr/bin/perl -e 'print "discard this prefix\n", "x" x 4096, "end"')
+(FAKE_EXIT=3 FAKE_STDERR="$diagnostic" status_is 3 run task)
+verify_run 3 exit 3
+failure_tail_is ' (truncated)' "$(/usr/bin/perl -e 'print "x" x 2044, "end"')"
+pass 'failure stderr tail limits output to ten lines and 2048 bytes'
+
+defaults=$HOME/.config/agye/defaults.env
+mkdir -p "$HOME/.config/agye"
+cat >"$defaults" <<'DEFAULTS'
+# optional defaults
+AGYE_MODEL=gemini-file
+AGYE_EFFORT=file-effort
+AGYE_SANDBOX=ws
+AGYE_TIMEOUT=40m
+AGYE_OK_STATUS=file-status
+AGYE_SURPRISE=ignored
+DEFAULTS
+new_run
+(FAKE_STATUS=file-status run task)
+args_are task 40m auto gemini-file file-effort
+verify_run 0
+grep -Eq '^agye:.*AGYE_SURPRISE' "$stderr" || fail 'unknown key lacked a warning'
+new_run
+(AGYE_MODEL=gemini-env AGYE_EFFORT=env-effort AGYE_SANDBOX=ro AGYE_TIMEOUT=30s AGYE_OK_STATUS=env-status \
+    FAKE_STATUS=env-status run task)
+args_are task 30s plan gemini-env env-effort
+verify_run 0
+new_run
+(AGYE_MODEL=gemini-env AGYE_EFFORT=env-effort AGYE_SANDBOX=ro AGYE_TIMEOUT=30s AGYE_OK_STATUS=env-status \
+    FAKE_STATUS=env-status run --model gemini-cli --effort cli-effort --sandbox ws --timeout 500ms task)
+args_are task 500ms auto gemini-cli cli-effort
+verify_run 0
+pass 'CLI overrides environment overrides defaults file and unknown file keys warn'
+
+cat >"$defaults" <<'DEFAULTS'
+AGYE_MODEL=$(touch SENTINEL)
+AGYE_EFFORT=`touch ALSO_SENTINEL`
+DEFAULTS
+new_run
+run task
+args_are task 45m plan '$(touch SENTINEL)' '`touch ALSO_SENTINEL`'
+verify_run 0
+test ! -e SENTINEL && test ! -e ALSO_SENTINEL || fail 'defaults file performed shell expansion'
+new_run
+(AGYE_MODEL= AGYE_EFFORT= run task)
+args_are task 45m plan '' ''
+verify_run 0
+pass 'defaults retain literal shell syntax and empty environment model and effort mask file values'
+
+root_run() {
+    root=$1
+    shift
+    "$agye" "$@" task >"$stdout" 2>"$stderr"
+    set -- "$root"/*
+    test "$#" -eq 1 && test -d "$1" || fail "expected one run at $root"
+    out=$1
+    printf '%s\n' "${out##*/}" | grep -Eq '^[0-9]{8}-[0-9]{6}-[0-9]+$' || fail 'invalid autogenerated run directory name'
+    verify_run 0
+}
+printf 'AGYE_OUT_ROOT=%s\n' "$HOME/file root" >"$defaults"
+root_run "$HOME/file root"
+(AGYE_OUT_ROOT="$HOME/env root" root_run "$HOME/env root")
+unlink "$defaults"
+root_run "$HOME/.cache/agye/runs"
+pass 'default and configured output roots contain private timestamp-and-PID run directories'
+
+/usr/bin/perl "$tests/plugin.pl" "$repo"
+pass 'plugin metadata and shipped files satisfy metadata and privacy checks'
+
+install_home=$HOME/install-home
+mkdir "$install_home"
+test_install() {
+    HOME="$install_home" /bin/sh "$repo/install.sh" --dry-run >"$stdout" 2>"$stderr"
+}
+test_install
+printf '%s -> %s\n' "$install_home/.local/bin/agye" "$agye" >"$expected"
+cmp "$expected" "$stdout" && test -z "$(ls -A "$install_home")" || fail 'installer dry-run output is wrong or wrote files'
+pass 'installer dry-run prints the symlink and leaves the temporary HOME empty'
+
+mkdir -p "$install_home/.local/bin"
+installed=$install_home/.local/bin/agye
+printf 'foreign file\n' >"$installed"
+status_is 73 test_install
+test "$(cat "$installed")" = 'foreign file' || fail 'installer changed the existing file'
+unlink "$installed"
+for target in "$agye" "$install_home/missing"; do
+    ln -s "$target" "$installed"
+    status_is 73 test_install
+    test "$(readlink "$installed")" = "$target" || fail 'installer changed the existing symlink'
+    unlink "$installed"
+done
+pass 'installer dry-run refuses any existing destination with exit 73 and preserves it'

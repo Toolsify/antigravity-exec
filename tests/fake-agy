@@ -1,0 +1,149 @@
+#!/usr/bin/perl
+# Portions derived from cxe. Copyright (c) 2026 Toolsify. MIT license.
+use strict;
+use warnings;
+use Cwd qw(getcwd);
+use IO::Handle ();
+use JSON::PP qw(encode_json);
+use POSIX qw(_exit);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC usleep);
+
+sub save_bytes {
+    my ($path, $bytes) = @_;
+    open my $file, '>:raw', $path or die "open $path: $!\n";
+    print {$file} $bytes or die "write $path: $!\n";
+    close $file or die "close $path: $!\n";
+}
+
+my $log = "$ENV{HOME}/fake";
+my $models = @ARGV && $ARGV[0] eq 'models';
+my $phase = $models ? 'models' : 'print';
+my $models_mode = $ENV{FAKE_MODELS} // 'ok';
+if ($models ? $models_mode eq 'hang' : defined $ENV{FAKE_WAIT}) {
+    save_bytes("$log/$phase.pid", $$);
+    save_bytes("$log/$phase.pgid", getpgrp(0));
+    save_bytes("$log/$phase.ppid", getppid());
+}
+open my $calls, '>>', "$log/calls" or die "open calls: $!\n";
+print {$calls} "$phase\n" or die "write calls: $!\n";
+close $calls or die "close calls: $!\n";
+
+my $prefix = $models ? 'models.' : '';
+save_bytes("$log/${prefix}argv", join("\0", @ARGV, ''));
+save_bytes("$log/${prefix}cwd", getcwd());
+binmode STDIN;
+save_bytes("$log/${prefix}stdin", do { local $/; <STDIN> } // '');
+binmode STDOUT;
+binmode STDERR;
+
+sub wait_for_signal {
+    my ($mode) = @_;
+    my $grandchild;
+    my $stubborn = $mode eq 'stubborn';
+    my $release = $mode eq 'release' || $mode eq 'release-grandchild';
+    my $orphan = $mode eq 'exit-cleanly' || $mode eq 'release-grandchild';
+    if ($mode eq 'grandchild' || $stubborn || $orphan) {
+        # The writer closes on exec. EOF means sleep has inherited the group and dispositions.
+        pipe my $reader, my $writer or die "grandchild pipe: $!\n";
+        $grandchild = fork() // die "fork grandchild: $!\n";
+        if (!$grandchild) {
+            close $reader;
+            $SIG{$_} = 'IGNORE' for $stubborn || $orphan ? qw(HUP INT QUIT TERM) : ();
+            exec '/bin/sleep', '60' or _exit(97);
+        }
+        close $writer;
+        save_bytes("$log/$phase.gc.pid", $grandchild);
+        {
+            local $SIG{ALRM} = sub { die "fake grandchild did not start\n" };
+            alarm 5;
+            my $length = read $reader, my $byte, 1;
+            alarm 0;
+            die "fake grandchild pipe: $!\n" unless defined $length && $length == 0;
+        }
+        close $reader or die "close grandchild pipe: $!\n";
+    }
+    if ($stubborn) {
+        $SIG{$_} = 'IGNORE' for qw(HUP INT QUIT TERM);
+    } elsif ($mode eq 'count-term') {
+        $SIG{TERM} = sub {
+            open my $terms, '>>', "$log/$phase.terms" or die "open TERM count: $!\n";
+            print {$terms} "TERM\n" or die "write TERM count: $!\n";
+            close $terms or die "close TERM count: $!\n";
+        };
+    } else {
+        for my $signal (qw(HUP INT QUIT TERM)) {
+            next if ($SIG{$signal} // '') eq 'IGNORE';
+            $SIG{$signal} = sub {
+                save_bytes("$log/$phase.signal-at", clock_gettime(CLOCK_MONOTONIC));
+                save_bytes("$log/$phase.signal", $signal);
+                exit 0 if $mode eq 'exit-cleanly';
+                waitpid($grandchild, 0) if $grandchild && !$orphan;
+                $SIG{$signal} = 'DEFAULT';
+                kill $signal, $$ or die "raise $signal: $!\n";
+            };
+        }
+    }
+    save_bytes("$log/$phase.ready", clock_gettime(CLOCK_MONOTONIC));
+    local $SIG{ALRM} = sub { die "fake agy never stopped or was released\n" };
+    alarm 15;
+    if ($release) {
+        usleep(5_000) until -e "$log/$phase.release";
+    } else {
+        sleep 1 while 1;
+    }
+    alarm 0;
+}
+
+if ($models) {
+    if ($models_mode eq 'unauth') {
+        print "Error: Please sign in\n";
+        STDOUT->flush or die "flush sign-in hint: $!\n";
+        print STDERR "fake models diagnostic\n";
+        exit 1;
+    }
+    print "fake model list\n";
+    STDOUT->flush or die "flush model list: $!\n";
+    wait_for_signal($ENV{FAKE_MODELS_WAIT} // 'grandchild') if $models_mode eq 'hang';
+    exit 0;
+}
+
+my $result = $ENV{FAKE_RESULT} // 'success';
+my %envelope = (
+    conversation_id => 'fake-conversation',
+    status => $ENV{FAKE_STATUS} // 'SuCcEsS',
+    response => "fake answer\n",
+    error => '',
+    duration_seconds => 0.25,
+    num_turns => 2,
+    usage => { input_tokens => 4, output_tokens => 3 },
+    finished_reason => 'stop',
+);
+if ($result eq 'status') {
+    $envelope{status} = 'ERROR';
+} elsif ($result eq 'error') {
+    $envelope{error} = 'fake envelope error';
+} elsif ($result eq 'response') {
+    $envelope{response} = " \t\r\n";
+} elsif ($result eq 'missing-status') {
+    delete $envelope{status};
+} elsif ($result eq 'missing-response') {
+    delete $envelope{response};
+} elsif ($result eq 'structured-response') {
+    $envelope{response} = { text => 'fake answer' };
+} elsif ($result eq 'structured-error') {
+    $envelope{error} = { message => 'fake envelope error' };
+} elsif ($result eq 'missing-error') {
+    delete $envelope{error};
+}
+
+my %raw = (
+    invalid => "not JSON\n", empty => '', array => "[]\n", multiple => "{}\n{}\n",
+    'numeric-response' => '{"status":"success","response":' . ('9' x 100) . "}\n",
+);
+my $output = $raw{$result} // (encode_json(\%envelope) . "\n");
+save_bytes("$log/result", $output);
+print $output or die "write fake result: $!\n";
+STDOUT->flush or die "flush fake result: $!\n";
+print STDERR ($ENV{FAKE_STDERR} // "fake diagnostic\n");
+wait_for_signal($ENV{FAKE_WAIT}) if defined $ENV{FAKE_WAIT};
+exit($ENV{FAKE_EXIT} // 0);
