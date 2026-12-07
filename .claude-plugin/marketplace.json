@@ -1,0 +1,7 @@
+{
+  "name": "agye-local",
+  "owner": {"name": "local"},
+  "plugins": [
+    {"name": "agye", "source": "./"}
+  ]
+}

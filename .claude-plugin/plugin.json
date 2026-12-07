@@ -1,0 +1,7 @@
+{
+  "name": "agye",
+  "description": "以无头模式运行 Antigravity CLI 并保存可验收的任务产物。",
+  "author": {"name": "local"},
+  "license": "MIT",
+  "keywords": ["agy", "antigravity", "claude-code", "cli"]
+}
