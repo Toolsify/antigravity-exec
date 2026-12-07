@@ -73,13 +73,23 @@ agye [options] [--task-file FILE | task words...] [-- native args...]
    - 提示词含 NUL 字节 → 退出 64；超过 128 KiB → 退出 64（macOS `ARG_MAX` 为 1 MiB，且提示词会出现在
      `ps` 里，所以 brief 不得含密钥，这与全局预检规则一致）。
    - `cmd.txt` 和 `--dry-run` 里用占位符 `-p=<task.md>` 代替提示词本身。
-3. native 参数黑名单：出现 `-p/--print/--prompt/--prompt-interactive/-i`、`--output-format`、`--input-format`、
-   `--print-timeout`、`--sandbox`、`--mode`、`--settings`、`--dangerously-skip-permissions`、
-   `-c/--continue`、`--conversation/-r/--resume` 任一项（含 `--opt=value` 与 `-p=value` 写法）→ 退出 64，
-   信息说明该选项由 agye 管理。其余（如 `--add-dir`、`--agent`、`--log-file`）原样透传，放在封装自己的参数之后。
+3. native 参数护栏（按规范化名字判定，不做字面匹配）。agy 是 Go flag 风格，同一选项可写成 `-name`、`--name`、
+   `-name=value`、`--name=value`，同名选项后者覆盖前者，所以封装拼出的档位参数必须不可被 `--` 之后的内容覆盖。
+   对 `--` 之后的**每个**以 `-` 开头的元素，取第一个 `=` 之前的部分作为名字，依次判定，命中即退出 64：
+   - 以 `--` 开头：去掉前导 `--`、转小写；等于托管名，或等于 `no-` 加托管名 → 拒绝。托管名集合：
+     `print`、`prompt`、`prompt-interactive`、`output-format`、`input-format`、`print-timeout`、`sandbox`、`mode`、
+     `settings`、`dangerously-skip-permissions`、`continue`、`conversation`、`resume`。
+   - 以单个 `-` 开头且名字恰好是「`-` 加一个字符」：字符为 `p`/`i`/`c`/`r`（`--print`/`--prompt-interactive`/
+     `--continue`/`--conversation` 的短别名）→ 拒绝；其他单字符原样放行（由 agy 自己报未定义）。
+   - 以单个 `-` 开头且名字多于一个字符（Go 风格单横线长名 `-sandbox=false`、短选项合并 `-xp`、粘连值 `-pfoo`）
+     → 一律拒绝，信息提示改用 `--long`、`-x value` 或 `-x=value`。单独的 `-` 视为位置参数，放行。
+   拒绝信息要带上选项名并说明该选项由 agye 管理或写法不被接受。其余（如 `--add-dir`、`--agent`、`--log-file`）
+   原样透传，放在封装自己的参数之后。这条是黑名单，U10 之后评估是否改成白名单。
 4. 模型护栏：`--model`/`AGYE_MODEL` 匹配 `/claude|sonnet|opus|fable/i` 时退出 64，除非设置 `AGYE_ALLOW_CLAUDE=1`。
-   这是落实已定决策「agy 里默认用 Gemini，不用 Claude 模型」。
+   这是落实已定决策「agy 里默认用 Gemini，不用 Claude 模型」。`--model`、`--effort`（含环境变量与 defaults.env
+   来源）的值不得以 `-` 开头，否则退出 64，避免它被拼进 agy 参数后吞掉或变成另一个选项。
 5. 新增 `--timeout`，默认 45m（cxe 没有；`agy -p` 默认 `0s` 即无限等待，后台任务不能无限挂着）。
+   值必须是严格大于 0 的 Go duration（含 `AGYE_TIMEOUT` 与 defaults.env 来源）；`0`、`0s`、`0.0s`、负值 → 退出 64。
 
 ## 3. 执行流程（顺序固定）
 
@@ -241,7 +251,7 @@ duration_seconds, num_turns, usage{...}, finished_reason`）**[已验证字段�
 
 必须覆盖的行为（与 cxe 的 `suite.sh` 一一对应，除去 Codex 专属的原生参数分类逻辑）：
 
-- 用法错误全部退出 64 且不启动 agy：空提示词、缺值、未知选项、黑名单 native 参数、提示词含 NUL 或超 128 KiB、
+- 用法错误全部退出 64 且不启动 agy：空提示词、缺值、未知选项、native 护栏（含单横线长名、短选项合并、`--no-` 前缀、大小写变体）、非正 `--timeout`、以 `-` 开头的 model/effort 值、提示词含 NUL 或超 128 KiB、
   `-C` 非目录、文件与参数词同时给出、Claude 模型护栏。
 - argv 构造：提示词字节原样（含换行、`-` 开头、非 UTF-8）；`cmd.txt` 与假 agy 记录的 argv 一致（占位符除外）；
   native 参数顺序与边界保持；`--dry-run` 不建产物。
@@ -249,7 +259,7 @@ duration_seconds, num_turns, usage{...}, finished_reason`）**[已验证字段�
 - 预检：未登录/挂起/agy 缺失 → 69/69/127 且**未**执行 `agy -p`（假 agy 的调用记录里没有 `-p=`）。
 - 判定：每种失败信封 → 70 且写 `turn.failed`；成功信封 → 0 且写 `turn.completed` 且 `last.txt` 非空；
   `AGYE_OK_STATUS` 覆盖有效；agy 的 1/2 透传，139 变 70。
-- 信号：HUP/INT/QUIT/TERM → 129/130/131/143；顽固子进程与孙进程 2 秒后被一起杀掉记 137；连续 TERM；
+- 信号：HUP/INT/QUIT/TERM → 129/130/131/143（预检阶段同样）；顽固子进程与孙进程 2 秒后被一起杀掉记 137（预检阶段同样）；连续 TERM；
   100 次重复 TERM 下 `exit.code` 始终完整；取消 stdin 读取阶段；看门狗超时 124。
 - 默认值优先级（CLI > 环境 > 文件）、`AGYE_*` 未知键警告。
 - `tests/plugin.pl`：校验 `.claude-plugin` 下仅有 `plugin.json` 与 `marketplace.json`，名称合法，无 `version`，
@@ -268,6 +278,9 @@ duration_seconds, num_turns, usage{...}, finished_reason`）**[已验证字段�
 | U7 | `--print-timeout` 到点时的退出码与信封内容 | §8 |
 | U8 | `GEMINI.md`/`AGENTS.md` 在无头模式是否加载 | brief 模板 |
 | U9 | `--output-format stream-json` 的事件形状，能否做实时进度 | 后续增强：目前 `json` 模式要到结束才有输出 |
+| U10 | agy 的完整参数语法：是否接受单横线长名、`--no-*`、短选项合并、别名；重复选项是否后者覆盖；有无能覆盖 sandbox/mode 的环境变量或项目级 settings | §2.3 护栏；据此评估改成白名单 |
+| U11 | 放行的 native 选项边界：`--add-dir` 是否扩大 `ws` 的可写范围，`--agent` 是否自带权限配置，`--log-file` 能否写任意路径 | §2.3 放行清单 |
+| U12 | agy 自己被外部信号杀死（崩溃、OOM）时的退出表现；当前实现记 `128+N`，与「封装被取消」的退出码无法区分 | §8 退出码表、§5 reason 枚举 |
 
 ## 13. 非目标与已知局限
 
@@ -275,4 +288,7 @@ duration_seconds, num_turns, usage{...}, finished_reason`）**[已验证字段�
 - 不自动切换模型或账号；额度耗尽/登录失败只暂停报告。
 - `result.json` 在运行结束前为空，后台运行期间看不到实时进度（待 U9 评估）。
 - 提示词在 `ps` 里可见（`agy -p` 的限制）；靠「brief 不含密钥」规则兜底，没有程序强制。
+- 终审留下的非阻断待办（Step 6 之前不处理，不影响失败即关闭）：agy 被外部信号杀死与封装被取消共用 `128+N`（U12）；
+  升级 KILL 只发给进程组，若 agy 自行脱离进程组则等待可能不返回（未验证）；产物建好后的提示词错误记成
+  `reason:"status"`，§5 的 reason 枚举没有对应值；`eval` 块依赖末尾裸哈希作返回值，写法脆弱。
 - 失败信封的 `status` 取值未穷举，成功集合在 U1 之前是推测值；采用 fail-closed，宁可误报失败也不误报成功。
