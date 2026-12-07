@@ -1,0 +1,757 @@
+#!/usr/bin/perl
+# Copyright (c) 2026 Toolsify
+# Copyright (c) 2026 agye contributors
+# SPDX-License-Identifier: MIT
+use strict;
+use warnings;
+use B qw(svref_2object SVp_POK);
+use Cwd qw(abs_path);
+use Encode qw(decode encode _utf8_off);
+use Fcntl qw(:DEFAULT :mode SEEK_SET SEEK_CUR);
+use File::Basename qw(basename);
+use File::Path qw(make_path);
+use File::Spec;
+use JSON::PP ();
+use Math::BigInt ();
+use POSIX qw(:signal_h :sys_wait_h setpgid strftime _exit);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
+
+use constant POLL_INTERVAL => 0.01;
+use constant KILL_GRACE => 2;
+use constant MAX_PROMPT_BYTES => 128 * 1024;
+use constant STDERR_TAIL_BYTES => 2048;
+use constant STDERR_TAIL_LINES => 10;
+
+my $json = JSON::PP->new->utf8->canonical;
+my $envelope_json = JSON::PP->new->utf8->allow_bignum;
+my @artifacts = qw(task.md cmd.txt result.json events.jsonl last.txt stderr.log exit.code);
+my @defaults = qw(model effort sandbox out_root timeout ok_status);
+my %default_key = map { ('AGYE_' . uc($_)) => $_ } @defaults;
+my %managed_native = map { $_ => 1 } qw(
+    -p --print --prompt --prompt-interactive -i --output-format --input-format
+    --print-timeout --sandbox --mode --settings --dangerously-skip-permissions
+    -c --continue --conversation -r --resume
+);
+
+# Tentative agy behavior (spec U1–U3). Keep these defaults together.
+my $default_ok_status = 'success,ok,completed,done';
+my @deny_commands = ('command(git push*)', qw(command(ssh*) command(scp*) command(sudo*)));
+my %sandbox = (
+    ro => { mode => 'plan', deny => [@deny_commands, qw(write(*) edit(*))] },
+    ws => { mode => 'auto', deny => [@deny_commands] },
+);
+
+# Preserve nohup and other inherited ignores. TERM always cancels a run.
+my @cancel_signals =
+    grep { $_ eq 'TERM' || ($SIG{$_} // '') ne 'IGNORE' } qw(HUP INT QUIT TERM);
+my %signal_number = (HUP => SIGHUP, INT => SIGINT, QUIT => SIGQUIT, TERM => SIGTERM);
+my %cancel_code = map { $_ => 128 + $signal_number{$_} } keys %signal_number;
+my $inherited_sigpipe = $SIG{PIPE} // 'DEFAULT';
+
+sub pending_cancellations {
+    my $pending = POSIX::SigSet->new;
+    sigpending($pending) or die "read pending signals: $!\n";
+    return grep { $pending->ismember($signal_number{$_}) } @cancel_signals;
+}
+
+sub usage_error {
+    print STDERR "agye: $_[0]\n";
+    exit 64;
+}
+
+sub check_model {
+    my ($model) = @_;
+    usage_error('Claude models require AGYE_ALLOW_CLAUDE=1')
+        if ($model // '') =~ /claude|sonnet|opus|fable/i && ($ENV{AGYE_ALLOW_CLAUDE} // '') ne '1';
+}
+
+sub parse_args {
+    my (@head, @native, @words, %opt);
+    while (@_) {
+        my $arg = shift;
+        if ($arg eq '--') { @native = @_; last }
+        push @head, $arg;
+    }
+    my %options = (
+        '-m' => 'model', '--model' => 'model', '-e' => 'effort', '--effort' => 'effort',
+        '--sandbox' => 'sandbox', '-C' => 'cd', '--cd' => 'cd', '--task-file' => 'file',
+        '--out-dir' => 'out', '--timeout' => 'timeout',
+    );
+    while (@head) {
+        my $arg = shift @head;
+        if (exists $options{$arg}) {
+            usage_error("missing value for $arg") unless @head;
+            $opt{$options{$arg}} = shift @head;
+        } elsif ($arg eq '--dry-run') {
+            $opt{dry} = 1;
+        } elsif ($arg eq '-h' || $arg eq '--help') {
+            print while <DATA>;
+            exit 0;
+        } elsif ($arg =~ /^-/) {
+            usage_error("unknown option $arg (see agye --help)");
+        } else {
+            @words = ($arg, @head);
+            last;
+        }
+    }
+    usage_error('supply either task words or --task-file') if @words && defined $opt{file};
+    for my $key (qw(cd file out)) {
+        usage_error('expected a nonempty path') if defined $opt{$key} && $opt{$key} eq '';
+    }
+    for my $index (0 .. $#native) {
+        my ($flag, $value) = split /=/, $native[$index], 2;
+        next unless defined $flag;
+        ($flag) = $flag =~ /\A(-[picr])/ if $flag =~ /\A-[picr]./s;
+        usage_error("native option $flag is managed by agye") if $managed_native{$flag};
+        if ($flag eq '--model' || $flag eq '-m') {
+            check_model($value // $native[$index + 1]);
+        } elsif ($native[$index] =~ /\A-m(.+)/s) {
+            check_model($1);
+        }
+    }
+    return (\%opt, \@words, \@native);
+}
+
+sub read_defaults {
+    my ($home) = @_;
+    my $path = "$home/.config/agye/defaults.env";
+    my %values;
+    my $config;
+    unless (open $config, '<:raw', $path) {
+        return \%values if $!{ENOENT};
+        die "open $path: $!\n";
+    }
+    while (<$config>) {
+        s/\r?\n\z//;
+        next if /^\s*(?:#|$)/;
+        if (/^\s*([A-Za-z_][A-Za-z_0-9]*)=(.*)\z/s) {
+            my ($key, $value) = ($1, $2);
+            if (exists $default_key{$key}) {
+                $values{$key} = $value;
+            } else {
+                warn "agye: $path:$.: ignoring unknown key $key\n";
+            }
+        } else {
+            warn "agye: $path:$.: ignoring malformed line\n";
+        }
+    }
+    close $config or die "read $path: $!\n";
+    return \%values;
+}
+
+sub duration_seconds {
+    my ($duration) = @_;
+    my %nanoseconds = (
+        ns => 1, us => 1000, "\xC2\xB5s" => 1000, "\xCE\xBCs" => 1000,
+        ms => 1_000_000, s => 1_000_000_000, m => 60_000_000_000, h => 3_600_000_000_000,
+    );
+    my $negative = $duration =~ s/\A-//;
+    $duration =~ s/\A\+// unless $negative;
+    return 0 if $duration eq '0';
+    my $maximum = $negative ? '9223372036854775808' : '9223372036854775807';
+    my $total = Math::BigInt->new(0);
+    while ($duration =~ /\G([0-9]*)(?:\.([0-9]*))?(ns|us|\xC2\xB5s|\xCE\xBCs|ms|s|m|h)/gc) {
+        my ($whole, $fraction, $unit) = ($1, $2 // '', $3);
+        return unless length($whole) || length($fraction);
+        $whole =~ s/\A0+//;
+        return if length($whole) > 19;
+        $total->badd(Math::BigInt->new($whole || 0)->bmul($nanoseconds{$unit}));
+        if (length $fraction) {
+            my $part = Math::BigInt->new($fraction)->bmul($nanoseconds{$unit});
+            $part->bdiv('1' . '0' x length($fraction));
+            $total->badd($part);
+        }
+        return if $total->bcmp($maximum) > 0;
+    }
+    return unless defined pos($duration) && pos($duration) == length($duration);
+    return ($negative ? -1 : 1) * ($total->numify / 1_000_000_000);
+}
+
+# Test-only timing overrides in seconds: AGYE_TEST_PRECHECK_TIMEOUT (15)
+# and AGYE_TEST_WATCHDOG_GRACE (60).
+sub test_seconds {
+    my ($key, $default) = @_;
+    my $value = $ENV{$key};
+    return defined($value) && $value =~ /\A(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\z/ ? $value + 0 : $default;
+}
+
+sub reserve_outputs {
+    my ($dir) = @_;
+    unless (lstat $dir) {
+        die "stat $dir: $!\n" unless $!{ENOENT};
+        make_path($dir, { mode => 0700 });
+    }
+    my @stat = lstat $dir;
+    usage_error('out-dir must be a directory (not a symlink)') unless @stat && S_ISDIR($stat[2]);
+    opendir my $directory, $dir or die "open $dir: $!\n";
+    my %existing = map { $_ => 1 } grep { $_ ne '.' && $_ ne '..' } readdir $directory;
+    closedir $directory or die "close $dir: $!\n";
+    for my $name (@artifacts) {
+        usage_error("output already exists: $dir/$name") if $existing{$name};
+    }
+    my $mode = $stat[2] & 07777;
+    if ($mode != 0700) {
+        usage_error(sprintf 'out-dir %s is not empty and has mode %04o; use a new path or an empty directory, or chmod 700 it',
+            $dir, $mode) if %existing;
+        chmod 0700, $dir or die "chmod $dir: $!\n";
+    }
+    my %files;
+    for my $name (@artifacts) {
+        my $flags = O_RDWR | O_CREAT | O_EXCL;
+        $flags |= O_APPEND if $name eq 'stderr.log';
+        unless (sysopen $files{$name}, "$dir/$name", $flags, 0600) {
+            my $exists = $!{EEXIST};
+            my $error = "$!";
+            delete $files{$name};
+            unlink "$dir/$_" for keys %files;
+            usage_error("output already exists: $dir/$name") if $exists;
+            die "create $dir/$name: $error\n";
+        }
+        binmode $files{$name}, ':raw';
+    }
+    return \%files;
+}
+
+sub write_bytes {
+    my ($handle, $bytes, $label) = @_;
+    my $offset = 0;
+    while ($offset < length($bytes)) {
+        my $written = syswrite $handle, $bytes, length($bytes) - $offset, $offset;
+        next if !defined($written) && $!{EINTR};
+        die "write $label: $!\n" unless $written;
+        $offset += $written;
+    }
+}
+
+sub prompt_error {
+    my ($prompt) = @_;
+    return 'prompt contains a NUL byte' if index($prompt, "\0") >= 0;
+    return 'prompt exceeds 128 KiB' if length($prompt) > MAX_PROMPT_BYTES;
+    return 'empty prompt' unless $prompt =~ /[^ \t\r\n]/;
+    return;
+}
+
+sub capture_prompt {
+    my ($input, $task) = @_;
+    binmode $input, ':raw' or die "open task input in byte mode: $!\n";
+    my $prompt = '';
+    my $readable = '';
+    vec($readable, fileno($input), 1) = 1;
+    # Poll even on an idle pipe so cancellation can end input capture.
+    while (!$task || !pending_cancellations()) {
+        my $ready = $readable;
+        my $count = select($ready, undef, undef, POLL_INTERVAL);
+        if ($count < 0) {
+            next if $!{EINTR};
+            die "wait for task input: $!\n";
+        }
+        next unless $count;
+        my $remaining = MAX_PROMPT_BYTES + 1 - length($prompt);
+        my $length = sysread $input, my $chunk, $remaining < 8192 ? $remaining : 8192;
+        if (!defined $length) {
+            next if $!{EINTR} || $!{EAGAIN};
+            die "read task input: $!\n";
+        }
+        last unless $length;
+        write_bytes($task, $chunk, 'task.md') if $task;
+        $prompt .= $chunk;
+        last if $remaining == $length || index($chunk, "\0") >= 0;
+    }
+    return $prompt;
+}
+
+sub read_stderr_tail {
+    my ($path) = @_;
+    # Keep our read offset independent of any descendant still holding stderr.
+    sysopen my $log, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK or return;
+    return unless -f $log;
+    my $size = -s $log or return;
+    my $length = $size > STDERR_TAIL_BYTES ? STDERR_TAIL_BYTES : $size;
+    defined sysseek($log, $size - $length, SEEK_SET) or return;
+    return unless sysread($log, my $tail, $length);
+    my $truncated = $size > $length;
+    unless ($tail =~ /\n\z/) {
+        if (length($tail) == STDERR_TAIL_BYTES) {
+            substr($tail, 0, 1, '');
+            $truncated = 1;
+        }
+        $tail .= "\n";
+    }
+    my @lines = $tail =~ /[^\n]*\n/g;
+    if (@lines > STDERR_TAIL_LINES) {
+        splice @lines, 0, @lines - STDERR_TAIL_LINES;
+        $truncated = 1;
+    }
+    my $text = decode('UTF-8', join('', @lines), sub { '?' });
+    $text =~ s/[^\pL\pM\pN\pP\pS\p{Zs}\t\n]/?/g;
+    return (encode('UTF-8', $text), $truncated);
+}
+
+sub now { clock_gettime(CLOCK_MONOTONIC) }
+
+sub guard_group {
+    my ($reader, $writer, $ready_reader, $ready_writer, $wrapper) = @_;
+    close $writer;
+    close $ready_reader;
+    setpgid(0, 0) or _exit(74);
+    @SIG{keys %signal_number} = ('IGNORE') x keys %signal_number;
+    sigprocmask(SIG_UNBLOCK, POSIX::SigSet->new(values %signal_number)) or _exit(74);
+
+    # Preserve the two handles even if the caller left a standard stream closed.
+    for my $handle ($reader, $ready_writer) {
+        next if fileno($handle) > 2;
+        my $fd = fcntl($handle, F_DUPFD, 3) or _exit(74);
+        open my $saved_handle, '+<&=', $fd or _exit(74);
+        $handle = $saved_handle;
+    }
+    sysopen my $null, '/dev/null', O_RDWR or _exit(74);
+    for my $fd (0 .. 2) {
+        defined POSIX::dup2(fileno($null), $fd) or _exit(74);
+    }
+    $0 = "agye-guardian $wrapper";
+    my %keep_fd = map { fileno($_) => 1 } ($reader, $ready_writer);
+    if (opendir my $directory, '/dev/fd') {
+        my @fds = grep { /\A[0-9]+\z/ } readdir $directory;
+        closedir $directory;
+        for my $fd (@fds) {
+            POSIX::close($fd) if $fd > 2 && !$keep_fd{$fd};
+        }
+    } else {
+        my $limit = POSIX::sysconf(POSIX::_SC_OPEN_MAX());
+        for my $fd (3 .. $limit - 1) {
+            POSIX::close($fd) unless $keep_fd{$fd};
+        }
+    }
+
+    # No agy process is started until the guardian is monitoring this pipe.
+    write_bytes($ready_writer, 'R', 'guardian readiness');
+    close $ready_writer;
+    my $length;
+    do { $length = sysread $reader, my $marker, 1 } while !defined($length) && $!{EINTR};
+
+    # EOF means the wrapper disappeared. The leader reserves its PGID until KILL.
+    kill 'TERM', -$$;
+    my $deadline = now() + KILL_GRACE;
+    while ((my $remaining = $deadline - now()) > 0) {
+        select undef, undef, undef, $remaining;
+    }
+    kill 'KILL', -$$;
+    _exit(74);
+}
+
+sub wait_for_guardian {
+    my ($reader) = @_;
+    my $readable = '';
+    vec($readable, fileno($reader), 1) = 1;
+    my $deadline = now() + 1;
+    while ((my $remaining = $deadline - now()) > 0) {
+        my $ready = $readable;
+        my $count = select($ready, undef, undef, $remaining);
+        next if $count < 0 && $!{EINTR};
+        last unless $count > 0;
+        my $length = sysread $reader, my $marker, 1;
+        next if !defined($length) && $!{EINTR};
+        return if $length && $marker eq 'R';
+        last;
+    }
+    die "guardian did not become ready\n";
+}
+
+sub exec_agy {
+    my ($command, $cwd, $stdout, $stderr, $error_pipe, $guardian, $wrapper, $previous) = @_;
+    my $code = 74;
+    eval {
+        setpgid(0, $guardian) or die "join guardian process group: $!\n";
+        _exit(74) unless getppid() == $wrapper;
+        @SIG{@cancel_signals} = ('DEFAULT') x @cancel_signals;
+        $SIG{PIPE} = $inherited_sigpipe;
+        sigprocmask(SIG_SETMASK, $previous) or die "restore signals: $!\n";
+        chdir $cwd or die "chdir $cwd: $!\n";
+        open STDIN, '<', '/dev/null' or die "redirect stdin: $!\n";
+        open STDOUT, '>&', $stdout or die "redirect stdout: $!\n";
+        open STDERR, '>&', $stderr or die "redirect stderr: $!\n";
+        no warnings 'exec';
+        exec {$command->[0]} @$command or do {
+            $code = $!{ENOENT} ? 127 : 126;
+            die "exec agy: $!\n";
+        };
+    };
+    my $error = $@;
+    eval {
+        write_bytes($error_pipe, "$code\n", 'exec error code');
+        write_bytes($stderr, "agye: $error", 'stderr.log');
+    };
+    _exit($code);
+}
+
+sub reap {
+    my ($pid) = @_;
+    while (waitpid($pid, 0) < 0 && $!{EINTR}) {}
+}
+
+sub run_command {
+    my ($command, $cwd, $stdout, $stderr, $timeout, $previous) = @_;
+    my ($pending) = pending_cancellations();
+    return { kind => 'cancel', code => $cancel_code{$pending}, signal => $pending } if $pending;
+
+    local $SIG{CHLD} = 'DEFAULT';
+    pipe my $reader, my $writer or die "create guardian pipe: $!\n";
+    pipe my $ready_reader, my $ready_writer or die "create guardian readiness pipe: $!\n";
+    pipe my $error_reader, my $error_writer or die "create exec error pipe: $!\n";
+    for my $handle ($writer, $error_writer) {
+        fcntl($handle, F_SETFD, FD_CLOEXEC) or die "protect control pipe: $!\n";
+    }
+    my $wrapper = $$;
+    my $guardian = fork() // die "fork guardian: $!\n";
+    unless ($guardian) {
+        eval { guard_group($reader, $writer, $ready_reader, $ready_writer, $wrapper) };
+        _exit(74);
+    }
+    close $reader;
+    close $ready_writer;
+
+    my ($pid, $reaped_child, $group_ready, $escalated);
+    my $result = eval {
+        setpgid($guardian, $guardian); # The guardian also establishes its group.
+        $group_ready = getpgrp($guardian) == $guardian;
+        die "establish guardian process group: $!\n" unless $group_ready;
+        wait_for_guardian($ready_reader);
+        close $ready_reader;
+        ($pending) = pending_cancellations();
+        if ($pending) {
+            { kind => 'cancel', code => $cancel_code{$pending}, signal => $pending };
+        } else {
+            my $watchdog = now() + $timeout;
+            $pid = fork() // die "fork agy: $!\n";
+            unless ($pid) {
+                close $writer;
+                close $error_reader;
+                exec_agy($command, $cwd, $stdout, $stderr, $error_writer, $guardian, $wrapper, $previous);
+            }
+            close $error_writer;
+            setpgid($pid, $guardian); # Join before forwarding any cancellation.
+
+            my ($interrupted, $timed_out, $deadline, $status);
+            my %forwarded;
+            while (1) {
+                # Pending bits stay set while blocked. Forward each signal once.
+                for my $signal (pending_cancellations()) {
+                    next if $forwarded{$signal};
+                    $interrupted //= $signal;
+                    $deadline //= now() + KILL_GRACE unless $escalated;
+                    kill $signal, -$guardian;
+                    $forwarded{$signal} = 1;
+                }
+                my $waited = waitpid($pid, WNOHANG);
+                if ($waited == $pid) {
+                    $reaped_child = 1;
+                    $status = $?;
+                    last;
+                }
+                die "wait for agy: $!\n" if $waited < 0 && !$!{EINTR};
+                if (!$interrupted && !$timed_out && now() >= $watchdog) {
+                    $timed_out = 1;
+                    $deadline = now() + KILL_GRACE;
+                    kill 'TERM', -$guardian unless $forwarded{TERM}++;
+                }
+                if (defined($deadline) && now() >= $deadline) {
+                    $escalated = kill 'KILL', -$guardian;
+                    undef $deadline;
+                }
+                select undef, undef, undef, POLL_INTERVAL;
+            }
+            my $exec_error = do { local $/; <$error_reader> };
+            if ($interrupted) {
+                { kind => 'cancel', code => $escalated ? 137 : $cancel_code{$interrupted}, signal => $interrupted };
+            } elsif ($timed_out) {
+                { kind => 'timeout', code => 124 };
+            } elsif (length($exec_error // '')) {
+                { kind => 'exec', code => 0 + $exec_error };
+            } elsif (WIFSIGNALED($status)) {
+                { kind => 'signal', code => 128 + WTERMSIG($status) };
+            } else {
+                { kind => 'exit', code => WEXITSTATUS($status) };
+            }
+        }
+    };
+    my $error = $@;
+    # Keep the guardian unreaped while signaling its group. Even on ordinary
+    # completion, descendants must not retain the run's output descriptors.
+    kill 'KILL', -$guardian if $group_ready && !$escalated;
+    kill 'KILL', $guardian unless $group_ready;
+    close $writer;
+    reap($pid) if $pid && !$reaped_child;
+    reap($guardian);
+    die $error if length $error;
+    return $result;
+}
+
+sub as_text { decode('UTF-8', $_[0], sub { '?' }) }
+
+sub json_string {
+    return defined($_[0]) && !ref($_[0]) && (svref_2object(\$_[0])->FLAGS & SVp_POK);
+}
+
+sub event_identifier {
+    return json_string($_[0]) && $_[0] =~ /\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\z/ ? $_[0] : undef;
+}
+
+sub event_number {
+    my ($number) = @_;
+    return unless defined($number) && !json_string($number);
+    my $class = ref $number;
+    if ($class eq 'Math::BigInt' || $class eq 'Math::BigFloat') {
+        $number = $number->numify;
+    } elsif ($class) {
+        return;
+    }
+    return POSIX::isfinite($number) ? $number : undef;
+}
+
+sub event_usage {
+    my ($usage, $depth) = @_;
+    return unless ref($usage) eq 'HASH' && $depth < 8;
+    my %counters;
+    for my $name (keys %$usage) {
+        next unless $name =~ /\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\z/;
+        my $value = $usage->{$name};
+        my $counter = ref($value) eq 'HASH' ? event_usage($value, $depth + 1) : event_number($value);
+        $counters{$name} = $counter if defined $counter;
+    }
+    return \%counters;
+}
+
+sub read_envelope {
+    my ($file) = @_;
+    defined sysseek($file, 0, SEEK_SET) or die "rewind result.json: $!\n";
+    my $bytes = '';
+    while (1) {
+        my $length = sysread $file, my $chunk, 8192;
+        next if !defined($length) && $!{EINTR};
+        die "read result.json: $!\n" unless defined $length;
+        last unless $length;
+        $bytes .= $chunk;
+    }
+    my $envelope = eval { $envelope_json->decode($bytes) };
+    return ref($envelope) eq 'HASH' ? $envelope : undef;
+}
+
+sub failed {
+    my ($code, $reason, $error, %details) = @_;
+    return ($code, { type => 'turn.failed', reason => $reason, status => undef, error => $error, %details });
+}
+
+sub verdict {
+    my ($process, $envelope, $ok_status) = @_;
+    my $raw = $process->{code};
+    my $kind = $process->{kind};
+    my $status = $envelope && json_string($envelope->{status}) ? $envelope->{status} : undef;
+    my %details = (status => scalar event_identifier($status));
+    return failed($raw, 'signal', 'agy run cancelled by signal', %details) if $kind eq 'cancel';
+    return failed($raw, 'signal', 'agy terminated by signal', %details) if $kind eq 'signal';
+    return failed(124, 'timeout', 'agy watchdog expired', %details) if $kind eq 'timeout';
+    return failed($raw == 127 ? 127 : 74, 'exit', 'could not start agy', %details) if $kind eq 'exec';
+    return failed($raw <= 63 ? $raw : 70, 'exit', 'agy exited unsuccessfully', %details, exit_code => $raw) if $raw;
+    return failed(70, 'parse', 'agy did not return a JSON object') unless $envelope;
+    return failed(70, 'status', 'agy reported an unsuccessful status', %details)
+        unless defined($status) && $ok_status->{lc $status};
+    my $error = $envelope->{error};
+    return failed(70, 'status', 'agy reported an error', %details)
+        if defined($error) && !(json_string($error) && $error eq '');
+    return failed(70, 'status', 'agy did not return a nonempty response', %details)
+        unless json_string($envelope->{response}) && $envelope->{response} =~ /\S/;
+    return (0, {
+        type => 'turn.completed',
+        %details,
+        conversation_id => scalar event_identifier($envelope->{conversation_id}),
+        finished_reason => scalar event_identifier($envelope->{finished_reason}),
+        duration_seconds => scalar event_number($envelope->{duration_seconds}),
+        num_turns => scalar event_number($envelope->{num_turns}),
+        usage => scalar event_usage($envelope->{usage}, 0),
+    });
+}
+
+sub run_task {
+    my ($opt, $cwd, $files, $listing, $prompt, $source, $args, $seconds, $previous) = @_;
+    write_bytes($files->{'cmd.txt'}, $listing, 'cmd.txt');
+    if (defined $prompt) {
+        write_bytes($files->{'task.md'}, $prompt, 'task.md');
+    } else {
+        $prompt = capture_prompt($source // \*STDIN, $files->{'task.md'});
+    }
+    my ($signal) = pending_cancellations();
+    return failed($cancel_code{$signal}, 'signal', 'agy run cancelled by signal') if $signal;
+    if (my $error = prompt_error($prompt)) {
+        warn "agye: $error\n";
+        return failed(64, 'status', $error);
+    }
+
+    my $log = $files->{'stderr.log'};
+    my $precheck = run_command(['agy', 'models'], $cwd, $log, $log,
+        test_seconds('AGYE_TEST_PRECHECK_TIMEOUT', 15), $previous);
+    if ($precheck->{kind} eq 'cancel') {
+        return failed($cancel_code{$precheck->{signal}}, 'signal', 'agy run cancelled during login precheck');
+    }
+    unless ($precheck->{kind} eq 'exit' && $precheck->{code} == 0) {
+        warn "agye: not signed in to agy; run 'agy' interactively to sign in\n";
+        my $code = $precheck->{kind} eq 'exec' && $precheck->{code} != 126 ? $precheck->{code} : 69;
+        my $error = $precheck->{kind} eq 'timeout' ? 'agy login precheck timed out' : 'agy login precheck failed';
+        return failed($code, 'precheck', $error);
+    }
+
+    my @cmd = ('agy', "-p=$prompt", @$args);
+    my $process = run_command(\@cmd, $cwd, $files->{'result.json'}, $log,
+        $seconds + test_seconds('AGYE_TEST_WATCHDOG_GRACE', 60), $previous);
+    my $envelope = read_envelope($files->{'result.json'});
+    if ($envelope && json_string($envelope->{response})) {
+        write_bytes($files->{'last.txt'}, encode('UTF-8', $envelope->{response}), 'last.txt');
+    }
+    my %ok_status = map { lc($_) => 1 } grep { length } map { s/\A\s+|\s+\z//gr }
+        split /,/, as_text($opt->{ok_status});
+    return verdict($process, $envelope, \%ok_status);
+}
+
+sub finish_run {
+    my ($files, $base_event, $code, $event) = @_;
+    my $events = $files->{'events.jsonl'};
+    my $exit_file = $files->{'exit.code'};
+    my $offset = sysseek($events, 0, SEEK_CUR);
+    defined $offset or die "find end of events.jsonl: $!\n";
+    my $ok = eval {
+        write_bytes($events, $json->encode({ %$base_event, %$event }) . "\n", 'events.jsonl');
+        write_bytes($exit_file, "$code\n", 'exit.code');
+        1;
+    };
+    if (!$ok) {
+        warn "agye: $@";
+        ($code, $event) = failed(74, 'exit', 'could not finalize run artifacts');
+        # Recover from a partial write without leaving a second terminal event.
+        truncate($events, $offset) && defined(sysseek($events, $offset, SEEK_SET))
+            or die "restore events.jsonl: $!\n";
+        truncate($exit_file, 0) && defined(sysseek($exit_file, 0, SEEK_SET))
+            or die "restore exit.code: $!\n";
+        write_bytes($events, $json->encode({ %$base_event, %$event }) . "\n", 'events.jsonl');
+        write_bytes($exit_file, "$code\n", 'exit.code');
+    }
+    return $code;
+}
+
+sub main {
+    for my $stream ([\*STDIN, '<'], [\*STDOUT, '>'], [\*STDERR, '>']) {
+        my ($handle, $mode) = @$stream;
+        unless (defined fcntl($handle, F_GETFD, 0)) {
+            open $handle, $mode, '/dev/null' or die "open /dev/null: $!\n";
+        }
+        binmode $handle, ':raw' or die "set standard stream byte mode: $!\n";
+    }
+    # PERL_UNICODE=A can mark OS argv as decoded without validating its bytes.
+    _utf8_off($_) for @ARGV;
+    my ($opt, $words, $native) = parse_args(@ARGV);
+    my $home = $ENV{HOME} // (getpwuid($<))[7];
+    my $file = read_defaults($home);
+    for my $key (keys %default_key) {
+        my $name = $default_key{$key};
+        $opt->{$name} //= $ENV{$key} // $file->{$key};
+    }
+    $opt->{sandbox} //= 'ro';
+    $opt->{timeout} //= '45m';
+    $opt->{ok_status} //= $default_ok_status;
+    my $policy = $sandbox{$opt->{sandbox}} or usage_error('expected --sandbox ws or ro');
+    my $seconds = duration_seconds($opt->{timeout});
+    usage_error('expected a Go duration for --timeout (for example 45m, 30s, 1h30m, 500ms)')
+        unless defined $seconds;
+    check_model($opt->{model});
+    usage_error('expected a nonempty path') if defined($opt->{out_root}) && $opt->{out_root} eq '' && !defined($opt->{out});
+
+    my $cwd = File::Spec->rel2abs($opt->{cd} // '.');
+    usage_error("working directory must be a directory: $cwd") unless -d $cwd;
+    $cwd = abs_path($cwd) // $cwd;
+    my @args = ('--output-format', 'json', '--print-timeout', $opt->{timeout});
+    for my $name (qw(model effort)) {
+        push @args, "--$name", $opt->{$name} if length($opt->{$name} // '');
+    }
+    push @args, '--sandbox', '--mode', $policy->{mode},
+        '--settings', $json->encode({ permissions => { deny => $policy->{deny} } }), @$native;
+    my $listing = join("\n", 'agy', '-p=<task.md>', @args) . "\n";
+
+    my ($prompt, $source);
+    if (@$words) {
+        $prompt = join(' ', @$words);
+    } elsif (defined $opt->{file}) {
+        sysopen $source, $opt->{file}, O_RDONLY | O_NONBLOCK
+            or usage_error("open task file $opt->{file}: $!");
+        usage_error("task file must not be a directory: $opt->{file}") if -d $source;
+        $prompt = capture_prompt($source) if -f $source;
+    }
+    if (defined $prompt) {
+        my $error = prompt_error($prompt);
+        usage_error($error) if $error;
+    }
+    if ($opt->{dry}) { print $listing; return 0 }
+
+    my $root = $opt->{out_root} // "$home/.cache/agye/runs";
+    my $stamp = strftime('%Y%m%d-%H%M%S', localtime);
+    my $dir = File::Spec->rel2abs($opt->{out} // "$root/$stamp-$$");
+
+    # Block cancellation until process exit, including artifact finalization.
+    # Only agy restores the caller's original signal mask.
+    my $signals = POSIX::SigSet->new(@signal_number{@cancel_signals});
+    my $previous = POSIX::SigSet->new;
+    sigprocmask(SIG_BLOCK, $signals, $previous) or die "block signals: $!\n";
+    $SIG{TERM} = 'DEFAULT' if ($SIG{TERM} // '') eq 'IGNORE';
+    my $mask = umask 0077;
+    my $files = reserve_outputs($dir);
+    umask $mask;
+    # A caller that closes its output pipe must still get complete artifacts.
+    local $SIG{PIPE} = 'IGNORE';
+    print STDERR "agye: out-dir: $dir\n";
+
+    my %base_event = (engine => 'agy', run => as_text(basename($dir)));
+    my %started = (%base_event, type => 'run.started', cwd => as_text($cwd),
+        model => length($opt->{model} // '') ? as_text($opt->{model}) : undef, sandbox => $opt->{sandbox});
+    my ($code, $event);
+    my $ok = eval {
+        write_bytes($files->{'events.jsonl'}, $json->encode(\%started) . "\n", 'events.jsonl');
+        ($code, $event) = run_task($opt, $cwd, $files, $listing, $prompt, $source, \@args, $seconds, $previous);
+        1;
+    };
+    unless ($ok) {
+        warn "agye: $@";
+        ($code, $event) = failed(74, 'exit', 'agye could not complete the run');
+    }
+    my ($signal) = pending_cancellations();
+    if ($signal && ($event->{reason} // '') ne 'signal') {
+        ($code, $event) = failed($cancel_code{$signal}, 'signal', 'agy run cancelled by signal');
+    }
+    $code = finish_run($files, \%base_event, $code, $event);
+    print STDERR "agye: exit $code; last: $dir/last.txt\n";
+    if ($code) {
+        my ($tail, $truncated) = read_stderr_tail("$dir/stderr.log");
+        if (defined $tail) {
+            my $label = $truncated ? ' (truncated)' : '';
+            print STDERR "agye: stderr tail:$label\n$tail";
+        } else {
+            print STDERR "agye: see $dir/events.jsonl for details\n";
+        }
+    }
+    if (-t STDOUT && seek($files->{'last.txt'}, 0, SEEK_SET)) {
+        while (read($files->{'last.txt'}, my $chunk, 8192)) { print STDOUT $chunk }
+    }
+    return $code;
+}
+
+my $status = eval { main() };
+if ($@) { warn "agye: $@"; exit 74 }
+exit $status;
+
+__DATA__
+Usage: agye [options] [--task-file FILE | task words...] [-- native args...]
+  -m, --model MODEL       Pass --model to agy
+  -e, --effort EFFORT     Pass --effort to agy
+      --sandbox MODE      ws | ro (default: ro)
+  -C, --cd DIR            Run agy in DIR
+      --task-file FILE    Read prompt from FILE (otherwise words or stdin)
+      --out-dir DIR       Write run artifacts in DIR
+      --timeout DUR       Go duration for --print-timeout (default: 45m)
+      --dry-run           Print argv, one argument per line
+  -h, --help              Show usage
