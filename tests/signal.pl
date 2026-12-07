@@ -225,12 +225,12 @@ launch('precheck-cancel-stubborn', 'models', [], FAKE_MODELS => 'hang', FAKE_MOD
 await_family('models', 1, 1);
 my $precheck_cancelled_at = now();
 send_to_wrapper('QUIT');
-assert_finished($precheck_cancelled_at + 6, 131, 'signal');
+assert_finished($precheck_cancelled_at + 6, 137, 'signal');
 die "stubborn precheck bypassed the two-second grace period\n" if now() - $precheck_cancelled_at < 1.8;
 assert_reaped('models');
 assert_no_main("models\n");
 $run = undef;
-print "ok - precheck escalation keeps the original QUIT cancellation code 131 after killing both processes\n";
+print "ok - precheck cancellation escalates to KILL, exits 137, and kills both processes\n";
 
 launch('precheck-timeout', 'models', [], FAKE_MODELS => 'hang', FAKE_MODELS_WAIT => 'stubborn',
     AGYE_TEST_PRECHECK_TIMEOUT => 0.75);

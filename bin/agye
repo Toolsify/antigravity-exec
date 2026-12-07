@@ -27,10 +27,9 @@ my $envelope_json = JSON::PP->new->utf8->allow_bignum;
 my @artifacts = qw(task.md cmd.txt result.json events.jsonl last.txt stderr.log exit.code);
 my @defaults = qw(model effort sandbox out_root timeout ok_status);
 my %default_key = map { ('AGYE_' . uc($_)) => $_ } @defaults;
-my %managed_native = map { $_ => 1 } qw(
-    -p --print --prompt --prompt-interactive -i --output-format --input-format
-    --print-timeout --sandbox --mode --settings --dangerously-skip-permissions
-    -c --continue --conversation -r --resume
+my %managed_native_long = map { $_ => 1 } qw(
+    print prompt prompt-interactive output-format input-format print-timeout
+    sandbox mode settings dangerously-skip-permissions continue conversation resume
 );
 
 # Tentative agy behavior (spec U1–U3). Keep these defaults together.
@@ -79,7 +78,9 @@ sub parse_args {
     );
     while (@head) {
         my $arg = shift @head;
-        if (exists $options{$arg}) {
+        if ($arg =~ /\A(?:--model|-m)=(.*)\z/s) {
+            $opt{model} = $1;
+        } elsif (exists $options{$arg}) {
             usage_error("missing value for $arg") unless @head;
             $opt{$options{$arg}} = shift @head;
         } elsif ($arg eq '--dry-run') {
@@ -99,14 +100,19 @@ sub parse_args {
         usage_error('expected a nonempty path') if defined $opt{$key} && $opt{$key} eq '';
     }
     for my $index (0 .. $#native) {
+        next unless $native[$index] =~ /\A-/;
         my ($flag, $value) = split /=/, $native[$index], 2;
-        next unless defined $flag;
-        ($flag) = $flag =~ /\A(-[picr])/ if $flag =~ /\A-[picr]./s;
-        usage_error("native option $flag is managed by agye") if $managed_native{$flag};
+        if ($flag =~ /\A--(.*)\z/s) {
+            my $name = lc $1;
+            $name =~ s/\Ano-//;
+            usage_error("native option $flag is managed by agye") if $managed_native_long{$name};
+        } elsif ($flag =~ /\A-[picr]\z/) {
+            usage_error("native option $flag is managed by agye");
+        } elsif (length($flag) > 2) {
+            usage_error("native option $flag uses an unsupported spelling (use --long, -x value, or -x=value)");
+        }
         if ($flag eq '--model' || $flag eq '-m') {
             check_model($value // $native[$index + 1]);
-        } elsif ($native[$index] =~ /\A-m(.+)/s) {
-            check_model($1);
         }
     }
     return (\%opt, \@words, \@native);
@@ -590,7 +596,7 @@ sub run_task {
     my $precheck = run_command(['agy', 'models'], $cwd, $log, $log,
         test_seconds('AGYE_TEST_PRECHECK_TIMEOUT', 15), $previous);
     if ($precheck->{kind} eq 'cancel') {
-        return failed($cancel_code{$precheck->{signal}}, 'signal', 'agy run cancelled during login precheck');
+        return failed($precheck->{code}, 'signal', 'agy run cancelled during login precheck');
     }
     unless ($precheck->{kind} eq 'exit' && $precheck->{code} == 0) {
         warn "agye: not signed in to agy; run 'agy' interactively to sign in\n";
@@ -658,8 +664,11 @@ sub main {
     $opt->{ok_status} //= $default_ok_status;
     my $policy = $sandbox{$opt->{sandbox}} or usage_error('expected --sandbox ws or ro');
     my $seconds = duration_seconds($opt->{timeout});
-    usage_error('expected a Go duration for --timeout (for example 45m, 30s, 1h30m, 500ms)')
-        unless defined $seconds;
+    usage_error('expected a positive Go duration for --timeout (for example 45m, 30s, 1h30m, 500ms)')
+        unless defined($seconds) && $seconds > 0;
+    for my $name (qw(model effort)) {
+        usage_error("value for --$name must not start with '-'") if ($opt->{$name} // '') =~ /\A-/;
+    }
     check_model($opt->{model});
     usage_error('expected a nonempty path') if defined($opt->{out_root}) && $opt->{out_root} eq '' && !defined($opt->{out});
 
@@ -752,6 +761,6 @@ Usage: agye [options] [--task-file FILE | task words...] [-- native args...]
   -C, --cd DIR            Run agy in DIR
       --task-file FILE    Read prompt from FILE (otherwise words or stdin)
       --out-dir DIR       Write run artifacts in DIR
-      --timeout DUR       Go duration for --print-timeout (default: 45m)
+      --timeout DUR       Positive Go duration for --print-timeout (default: 45m)
       --dry-run           Print argv, one argument per line
   -h, --help              Show usage

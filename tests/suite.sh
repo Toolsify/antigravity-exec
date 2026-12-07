@@ -91,6 +91,15 @@ printf 'agye: out-dir: %s\nagye: exit 0; last: %s/last.txt\n' "$out" "$out" >"$e
 cmp "$expected" "$stderr" && test ! -s "$stdout" || fail 'unexpected non-TTY success summary'
 pass 'default run prechecks login, uses ro and 45m, and writes an exact success envelope and event'
 
+cp "$out/cmd.txt" "$expected"
+printf '%s\n' --add-dir x --agent=name --log-file '' - -x >>"$expected"
+new_run
+before=$(call_count)
+status_is 0 run --dry-run task -- --add-dir x --agent=name --log-file '' - -x
+cmp "$expected" "$stdout" && test ! -s "$stderr" || fail 'dry-run changed allowed native argv'
+test ! -e "$out" && test "$(call_count)" -eq "$before" || fail 'dry-run created artifacts or invoked agy'
+pass 'dry-run preserves native option order, an empty value, a lone dash and an unmanaged short option'
+
 new_run
 run -m gemini-example -e unlisted --sandbox ws --timeout 1h30m task -- --add-dir 'native path' --agent=name
 args_are task 1h30m auto gemini-example unlisted --add-dir 'native path' --agent=name
@@ -156,34 +165,80 @@ usage -C 'missing dir' task
 usage --dry-run --cd 'task input' task
 pass 'unknown, missing, invalid and conflicting options fail with exit 64 before agy starts'
 
+native_diagnostic() {
+    grep -Fq -- "${1%%=*}" "$stderr" || fail "native diagnostic lacks option $1"
+    if test "$2" = managed; then
+        grep -Eiq 'manag|reserv|control' "$stderr" || fail "native diagnostic does not identify $1 as managed"
+    else
+        for form in --long '-x value' '-x=value'; do
+            grep -Fq -- "$form" "$stderr" || fail "native diagnostic for $1 lacks advice to use $form"
+        done
+    fi
+}
+native_usage() {
+    usage task -- "$1"
+    native_diagnostic "$@"
+    usage task -- --agent example "$1"
+    native_diagnostic "$@"
+    usage --dry-run task -- --agent example -- "$1"
+    native_diagnostic "$@"
+}
 for option in -p --print --prompt --prompt-interactive -i --output-format --input-format \
     --print-timeout --sandbox --mode --settings --dangerously-skip-permissions \
-    -c --continue --conversation -r --resume; do
+    -c --continue --conversation -r --resume --no-sandbox --no-dangerously-skip-permissions \
+    --Sandbox --SANDBOX; do
     for spelling in "$option" "$option=value"; do
-        usage task -- --agent example "$spelling"
-        grep -Fq -- "$option" "$stderr" && grep -Eiq 'manag|reserv|control' "$stderr" ||
-            fail "blacklist diagnostic lacks the managed option $spelling"
+        native_usage "$spelling" managed
     done
 done
+native_usage --SANDBOX=false managed
 usage --dry-run task -- --settings='{}'
-pass 'all reserved native options and their equals spellings are rejected, including on dry-run'
+pass 'reserved native options, including short aliases, case and no- variants, are rejected even after a second delimiter'
 
-for model in hidden-Claude example-SONNET example-opus example-FaBlE; do
-    usage --model "$model" task
+for spelling in -sandbox -sandbox=false -mode=auto '-settings={}' -dangerously-skip-permissions \
+    -output-format=text -print-timeout=0s -xp=1 -pvalue -mclaude; do
+    native_usage "$spelling" unsupported
 done
-(AGYE_MODEL=example-sonnet usage task)
-(AGYE_ALLOW_CLAUDE=true usage -m example-fable task)
-usage task -- --model example-claude
-usage task -- --model=example-opus
+pass 'native Go-style long options, clusters and attached short values are rejected with spelling advice'
+
+model_usage() {
+    usage "$@"
+    grep -Fq 'AGYE_ALLOW_CLAUDE=1' "$stderr" || fail 'restricted model did not reach the model guard'
+}
+for model in hidden-Claude example-SONNET example-opus example-FaBlE; do
+    model_usage --model "$model" task
+done
+(AGYE_MODEL=example-sonnet model_usage task)
+(AGYE_ALLOW_CLAUDE=true model_usage -m example-fable task)
+model_usage --model claude-x task
+model_usage --model=example-sonnet task
+model_usage -m example-opus task
+model_usage -m=example-fable task
+model_usage task -- --model claude-x
+model_usage task -- --model=example-sonnet
+model_usage task -- -m example-opus
+model_usage task -- -m=example-fable
 new_run
 (AGYE_ALLOW_CLAUDE=1 AGYE_MODEL=example-sonnet run task)
 args_are task 45m plan example-sonnet ''
+verify_run 0
+new_run
+run -m=gemini-wrapper task
+args_are task 45m plan gemini-wrapper ''
 verify_run 0
 new_run
 run task -- --model=gemini-native
 args_are task 45m plan '' '' --model=gemini-native
 verify_run 0
 pass 'restricted model names are rejected case-insensitively unless AGYE_ALLOW_CLAUDE=1'
+
+for dash_value in -x --foo; do
+    usage -m "$dash_value" task
+    usage -e "$dash_value" task
+done
+(AGYE_MODEL=-x usage task)
+(AGYE_EFFORT=-x usage task)
+pass 'dash-leading CLI and environment model and effort values are rejected before agy starts'
 
 printf '\r\n \t' >'blank task'
 printf 'a\000b\n' >'nul task'
@@ -209,6 +264,18 @@ new_run
 args_are task 30s plan '' ''
 verify_run 0
 pass 'Go-style duration strings are accepted verbatim and malformed CLI and environment values exit 64'
+
+for duration in 0 0s 0.0s +0 -5s; do usage --timeout "$duration" task; done
+(AGYE_TIMEOUT=0 usage task)
+for duration in 45m 500ms 1.5h; do
+    new_run
+    before=$(call_count)
+    status_is 0 run --dry-run --timeout "$duration" task
+    test "$(awk '$0 == "--print-timeout" { getline; print }' "$stdout")" = "$duration" &&
+        test ! -s "$stderr" || fail "dry-run did not preserve --print-timeout $duration"
+    test ! -e "$out" && test "$(call_count)" -eq "$before" || fail 'dry-run created artifacts or invoked agy'
+done
+pass 'non-positive CLI and environment durations exit 64 and positive durations are preserved on dry-run'
 
 new_run
 mkdir "$out"
@@ -358,6 +425,19 @@ pass 'failure stderr tail limits output to ten lines and 2048 bytes'
 
 defaults=$HOME/.config/agye/defaults.env
 mkdir -p "$HOME/.config/agye"
+for invalid_default in 'AGYE_TIMEOUT=-1m' 'AGYE_MODEL=-x' 'AGYE_EFFORT=-x'; do
+    printf '%s\n' "$invalid_default" >"$defaults"
+    usage task
+done
+pass 'non-positive timeout and dash-leading model or effort in defaults.env exit 64 before agy starts'
+
+printf '%s\n' AGYE_TIMEOUT=-1m AGYE_MODEL=-x AGYE_EFFORT=-x >"$defaults"
+new_run
+(AGYE_MODEL=gemini-env AGYE_EFFORT=-x AGYE_TIMEOUT=-2m run --effort cli-effort --timeout 30s task)
+args_are task 30s plan gemini-env cli-effort
+verify_run 0
+pass 'selected timeout, model and effort override invalid lower-priority values'
+
 cat >"$defaults" <<'DEFAULTS'
 # optional defaults
 AGYE_MODEL=gemini-file
