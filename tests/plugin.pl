@@ -190,7 +190,27 @@ sub check_phrases {
 check_phrases($skill, $skill_text, 'agye --task-file', 'agye: out-dir: ', 'cxe:task-accept',
     qw(engine GEMINI.md AGENTS.md CLAUDE.md), '--sandbox ws', '--sandbox ro');
 die "$skill must describe exit 69\n" unless $skill_text =~ /\b69\b/;
-check_phrases($command, $command_text, 'agye --task-file "$task"', '--sandbox ro');
+my ($options) = $skill_text =~ /^3\. \*\*Choose options\.\*\*(.*?)^4\. /ms;
+die "$skill must describe option selection\n" unless defined $options;
+check_phrases($skill, $options, 'For `ws`, pass one `--allow-cmd PREFIX`', "the brief's acceptance checks",
+    qw(`python3` `npm` `cargo`), 'Pass only the prefixes those checks require',
+    'Do not pass shells', 'first word agye rejects');
+for my $rule (
+    ['`3`', '--print-timeout', 'incomplete', 'Report the timeout and stop without retrying automatically'],
+    ['`1`–`63` (other)', 'agy returned its own error code', 'stderr.log', 'result.json'],
+    ['`70`', 'auto-denied', 'tool or command missing an allow rule', 'let the user decide',
+        '--allow-cmd', 'Never use `--dangerously-skip-permissions` or switch to Codex'],
+) {
+    my ($code, @phrases) = @$rule;
+    my ($meaning) = $skill_text =~ /^\s*\| \Q$code\E \| ([^\n]+) \|$/m;
+    die "$skill must have an exit $code table row\n" unless defined $meaning;
+    check_phrases($skill, $meaning, @phrases);
+}
+my ($boundaries) = $skill_text =~ /^## Execution boundaries\n(.*?)^## Handoff\n/ms;
+die "$skill must include execution boundaries in the brief template\n" unless defined $boundaries;
+check_phrases($skill, $boundaries, 'Antigravity must not run `git add`, `git commit`, or `git push`',
+    'even if global instructions require committing', 'working tree for Claude to review and accept');
+check_phrases($command, $command_text, 'agye --task-file "$task"', '--sandbox ro', '--allow-cmd PREFIX');
 print "ok - skill and command document their required launch, sandbox and handoff details\n";
 
 check_private_text($_, 1) for ($skill, $command);

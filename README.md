@@ -8,11 +8,16 @@
 bin/agye --help
 bin/agye --dry-run --sandbox ws --timeout 1h30m '检查当前项目'
 bin/agye --sandbox ro --task-file brief.md
+bin/agye --sandbox ws --allow-cmd python3 --task-file brief.md
 ```
 
 实际任务要求 PATH 中有已登录的 `agy`，封装先运行 `agy models` 检查登录。提示词可来自参数、任务文件或标准输入。提示词会出现在进程参数里，请只写凭证引用。
 
-默认使用 `ro` 和 `45m`。`ws` 用于工作区代码任务，两个档位的实际权限仍待验证。可参考 `defaults.env.example` 配置 `~/.config/agye/defaults.env`，优先级为命令行、环境变量、配置文件。超时使用 Go duration 写法。
+默认使用 `ro` 和 `45m`。2026-12-08 使用 `agy` 1.5.25 免费账号实测，`ws` 用 `accept-edits` 和 allow 白名单可以修改工作区、运行已授权的测试。`ro` 实测可完成审查，收到改动任务时只产出计划。它的只读性依赖 `plan` 模式和 OS 沙箱，没有硬性写入 deny。
+
+两个档位都内置只读命令白名单。验收需要额外命令时，在命令行用 `--allow-cmd` 逐个添加所需前缀。授权 `python3` 等解释器意味着可以在 OS 沙箱范围内执行任意代码。
+
+可参考 `defaults.env.example` 配置 `~/.config/agye/defaults.env`，优先级为命令行、环境变量、配置文件。超时使用 Go duration 写法。
 
 ## Claude Code 插件
 
