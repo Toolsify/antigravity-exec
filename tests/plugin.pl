@@ -219,6 +219,24 @@ check_phrases($skill, $boundaries, 'Antigravity must not run `git add`, `git com
 check_phrases($command, $command_text, 'agye --task-file "$task"', '--sandbox ro', '--allow-cmd PREFIX');
 print "ok - skill and command document their required launch, sandbox and handoff details\n";
 
+check_phrases($skill, $completion, 'compare `git status --short`', 'file inventory for non-Git workspaces',
+    'baseline recorded before launch', 'possible `ro` violation', 'do not auto-revert');
+my $readme = 'README.md';
+my $readme_text = read_file($readme);
+my @ro_phrases = ('read-only by policy plus detection', 'prefix allow rules check only the command prefix',
+    '`--output` can write inside the workspace');
+check_phrases($command, $command_text, @ro_phrases);
+my @readme_ro_phrases = ('前缀 allow 规则只匹配命令前缀', 'Git 的 `--output` 仍可写入工作区',
+    '`ro` 采用只读策略', '运行后与基线比较以检测工作区变化');
+check_phrases($readme, $readme_text, @readme_ro_phrases);
+my @allow_cmd_phrases = ('first-word blocklist is partial', 'arbitrary execution inside the OS sandbox',
+    'prefixes the user deliberately authorizes');
+check_phrases($skill, $options, @allow_cmd_phrases);
+my @readme_allow_cmd_phrases = ('首词阻止列表只覆盖部分命令', '在 `ws` 下，每项 `--allow-cmd` 都应视为允许',
+    '在 OS 沙箱内任意执行命令', '仅使用用户审慎选择并明确授权的前缀');
+check_phrases($readme, $readme_text, @readme_allow_cmd_phrases);
+print "ok - skill, command and README document ro detection and command prefix risks\n";
+
 check_private_text($_, 1) for ($skill, $command);
 print "ok - shipped plugin text passes privacy, attribution, checkout path and model name checks\n";
 

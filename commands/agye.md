@@ -31,7 +31,8 @@ agye --task-file "$task"
 
 Usage
 
-agye defaults to `--sandbox ro` (read-only). Use `--sandbox ws` for edits and `--allow-cmd`.
+agye defaults to `--sandbox ro`. Use `--sandbox ws` for edits and `--allow-cmd`.
+Since prefix allow rules check only the command prefix and Git's `--output` can write inside the workspace, `ro` is read-only by policy plus detection through a post-run comparison with the baseline.
 
 ```text
 /agye:agye --sandbox ws Add an empty input test to the parser

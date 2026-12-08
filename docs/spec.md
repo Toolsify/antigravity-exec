@@ -117,21 +117,29 @@ agy -p=<提示词> --output-format json --print-timeout <DUR>
 
 | 档位 | 参数 | 用途与写入权限 |
 |---|---|---|
-| `ro` | `--sandbox --mode plan` | 调查和审查。只读性依赖 `plan` 模式和 OS 沙箱，无 `write_file` allow 或硬性写入 deny。 |
+| `ro` | `--sandbox --mode plan` | 调查和审查。以 `plan` 模式和 allow 白名单执行只读策略，运行后检测工作区变化。 |
 | `ws` | `--sandbox --mode accept-edits` | 修改工作区代码并运行已授权的测试。允许 `write_file(<工作区真实路径>)`。 |
 
 `--settings` 以 `{"permissions":{"allow":[...],"deny":[...]}}` 注入会话级权限。JSON 使用 canonical 编码，`cmd.txt` 和
 `--dry-run` 都显示最终的 settings。
 
-- 两个档位的 allow 都从内置只读命令开始，顺序为 `ls`、`cat`、`head`、`tail`、`wc`、`grep`、`rg`、`pwd`、
+- 两个档位的 allow 都从内置只读命令开始，顺序为 `ls`、`cat`、`head`、`tail`、`wc`、`grep`、`pwd`、
   `git status`、`git diff`、`git log`、`git show`。每项采用 `command(<命令前缀>)` 语法，前缀可包含子命令。
+- allow 规则只匹配命令前缀，参数仍由命令处理。OS 沙箱允许写入工作区，因此在 `ro` 下，`git diff`、`git log`、
+  `git show` 仍能通过 `--output=<文件>` 写入工作区。运行后将 `git status --short`（非 Git 工作区使用文件清单）
+  与启动前的基线比较，并将差异报告为可能违反 `ro`。基线比较属于检测性控制，无法硬性保证工作区不被写入。
 - `--allow-cmd PREFIX` 需要 `--sandbox ws`，有效档位为 `ro`（含默认值）时退出 64。OS 沙箱允许写入工作区，额外的
   命令授权会削弱 `ro` 的只读约束。重复指定可逐项追加 `command(PREFIX)`，也可写成 `--allow-cmd=PREFIX`。前缀须为
   有效 UTF-8，去掉首尾空白后，重复值保留首次出现的顺序，已内置的前缀保持在原位。空值、含 `*`、`(`、`)`、换行或
   其他控制字符的值、以 `-` 开头的值均退出 64。
   按空白分词后，取首词的 basename 并忽略大小写，若为 `sh`、`bash`、`zsh`、`dash`、`ksh`、`fish`、`env`、`eval`、
-  `exec`、`xargs`、`nohup`、`sudo`、`ssh` 或 `scp`，则退出 64。开头两个词为 `git push` 时也退出 64，对应的 deny 规则优先。
+  `exec`、`xargs`、`nohup`、`sudo`、`ssh`、`scp`、`csh`、`tcsh`、`ash`、`mksh`、`yash`、`rc`、`command`、
+  `builtin`、`timeout`、`stdbuf`、`nice`、`time`、`doas`、`su`、`busybox` 或 `setsid`，则退出 64。
+  开头两个词为 `git push` 时也退出 64，对应的 deny 规则优先。
   该选项只在封装层的命令行生效，使用时放在提示词和 native 分隔符 `--` 之前。
+  首词阻止列表并不穷尽所有风险。`find`、`awk`、`sed`、`make`、`npm`、`npx`、`python3 -c` 和 `rg --pre`
+  等前缀仍能执行任意命令。在 `ws` 下添加任何 `--allow-cmd` 都应视为允许在 OS 沙箱内任意执行，必须由用户审慎选择。
+  例如，需要 ripgrep 时，可在 `ws` 下显式传入 `--allow-cmd rg`。
 - `ws` 的 allow 最后一项是 `write_file(<工作区真实路径>)`，覆盖该目录下的文件。路径是 `-C` 目录（缺省为当前目录）
   经过 `abs_path` 解析后的结果。无法解析、路径为 `/`、含 `(`、`)`、`*` 或任何控制字符，或并非有效 UTF-8 时退出 64。
   工作区等于 `$HOME` 或 passwd 记录中的家目录，或为任一的祖先目录时，`ws` 也退出 64。比较时两个家目录分别用

@@ -34,9 +34,12 @@ my %managed_native_long = map { $_ => 1 } qw(
 
 my $default_ok_status = 'success,ok,completed,done';
 my %sandbox_mode = (ro => 'plan', ws => 'accept-edits');
-my @read_commands = (qw(ls cat head tail wc grep rg pwd), 'git status', 'git diff', 'git log', 'git show');
+my @read_commands = (qw(ls cat head tail wc grep pwd), 'git status', 'git diff', 'git log', 'git show');
 my @deny_rules = map { "command($_)" } ('git push', qw(ssh scp sudo));
-my %blocked_allow_cmd = map { $_ => 1 } qw(sh bash zsh dash ksh fish env eval exec xargs nohup sudo ssh scp);
+my %blocked_allow_cmd = map { $_ => 1 } qw(
+    sh bash zsh dash ksh fish env eval exec xargs nohup sudo ssh scp
+    csh tcsh ash mksh yash rc command builtin timeout stdbuf nice time doas su busybox setsid
+);
 
 # Preserve nohup and other inherited ignores. TERM always cancels a run.
 my @cancel_signals =

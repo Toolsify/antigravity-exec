@@ -54,7 +54,7 @@ args_with_policy_are() {
         push @expected, ("--model", $model) if length $model;
         push @expected, ("--effort", $effort) if length $effort;
         my @allow = map { "command($_)" } (
-            qw(ls cat head tail wc grep rg pwd), "git status", "git diff", "git log", "git show",
+            qw(ls cat head tail wc grep pwd), "git status", "git diff", "git log", "git show",
             split(/\n/, decode("UTF-8", $extra)),
         );
         push @allow, "write_file(" . decode("UTF-8", $cwd) . ")" if $mode eq "accept-edits";
@@ -208,12 +208,22 @@ for prefix in '' '   ' 'git*' 'git(' 'git)' "$(printf 'git\nstatus')" \
     usage --sandbox ws --allow-cmd "$prefix" task
     grep -Fq -- '--allow-cmd' "$stderr" || fail 'invalid-prefix diagnostic omitted --allow-cmd'
 done
-for command in sh bash zsh dash ksh fish env eval exec xargs nohup sudo ssh scp /bin/sh ./bash /usr/bin/env SH; do
+for command in sh bash zsh dash ksh fish env eval exec xargs nohup sudo ssh scp /bin/sh ./bash /usr/bin/env SH \
+    csh tcsh ash mksh yash rc command builtin timeout stdbuf nice time doas su busybox setsid /usr/bin/timeout TIMEOUT; do
     usage --sandbox ws --allow-cmd "  $command arg  " task
     grep -Fq -- "--allow-cmd does not permit $command as the first word" "$stderr" ||
         fail "forbidden-prefix diagnostic lacks the blocked first word $command"
 done
 pass 'allow-cmd rejects malformed prefixes and blocked first-word basenames regardless of case'
+
+printf '%s\n' 'agye: value for --allow-cmd must be valid UTF-8' >"$expected"
+for prefix in "$(printf 'git\377')" "$(printf 'git\300\200')" "$(printf '\377')"; do
+    usage --sandbox ws --allow-cmd "$prefix" task
+    cmp "$expected" "$stderr" || fail 'invalid UTF-8 prefix did not produce only the expected --allow-cmd diagnostic'
+    usage --sandbox ws --allow-cmd="$prefix" task
+    cmp "$expected" "$stderr" || fail 'invalid UTF-8 prefix did not produce only the expected --allow-cmd diagnostic'
+done
+pass 'allow-cmd rejects invalid UTF-8 in separate and equals values'
 
 for prefix in 'git push' 'git push origin' '  git   push origin main  '; do
     usage --sandbox ws --allow-cmd "$prefix" task
@@ -254,6 +264,26 @@ usage --sandbox ws -C 'unsafe policy link' task
 grep -Fq -- 'working directory for --sandbox ws must not contain parentheses or control characters' "$stderr" ||
     fail 'workspace diagnostic did not identify the unsafe symlink target'
 pass 'ws rejects resolved paths with parentheses or controls while ro uses them without a write rule'
+
+invalid_utf8_parent=$(mktemp -d "$HOME/work/invalid-utf8-XXXXXXXX")
+invalid_utf8_dir="$invalid_utf8_parent/$(printf 'bad\377dir')"
+if mkdir "$invalid_utf8_dir" 2>"$stderr"; then
+    usage --sandbox ws -C "$invalid_utf8_dir" task
+    printf '%s\n' 'agye: working directory for --sandbox ws must be valid UTF-8' >"$expected"
+    cmp "$expected" "$stderr" || fail 'invalid UTF-8 workspace path did not produce the expected ws diagnostic'
+    new_run
+    run --sandbox ro -C "$invalid_utf8_dir" task
+    args_with_policy_are "$invalid_utf8_dir" '' task 45m plan '' ''
+    verify_run 0
+    printf '%s' "$invalid_utf8_dir" >"$expected"
+    cmp "$expected" "$fake/cwd" && cmp "$expected" "$fake/models.cwd" ||
+        fail 'ro agy phases did not use the directory with invalid UTF-8'
+    rmdir "$invalid_utf8_dir"
+    pass 'ws rejects a directory with invalid UTF-8 while ro uses it without a write rule'
+else
+    printf 'skip - cannot create a directory with invalid UTF-8 (%s)\n' "$(sed 's/^.*: //' "$stderr")"
+fi
+rmdir "$invalid_utf8_parent"
 
 home_workspace_usage() {
     usage --sandbox ws -C "$1" task
