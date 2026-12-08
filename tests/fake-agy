@@ -124,6 +124,12 @@ if ($result eq 'status') {
     $envelope{error} = 'fake envelope error';
 } elsif ($result eq 'response') {
     $envelope{response} = " \t\r\n";
+} elsif ($result eq 'empty-response') {
+    $envelope{response} = '';
+} elsif ($result eq 'print-timeout') {
+    $envelope{status} = 'ERROR';
+    $envelope{finished_reason} = 'print_timeout';
+    $envelope{response} = "fake partial answer\n";
 } elsif ($result eq 'missing-status') {
     delete $envelope{status};
 } elsif ($result eq 'missing-response') {

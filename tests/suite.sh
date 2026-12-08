@@ -45,22 +45,24 @@ usage() {
     test "$(call_count)" -eq "$before" || fail 'usage error invoked fake agy'
 }
 args_are() {
-    /usr/bin/perl -I "$tests" -MAgyeTest=read_bytes -MJSON::PP=decode_json -e '
-        my ($fake, $out, $prompt, $duration, $sandbox, $model, $effort, @native) = @ARGV;
-        my @actual = split /\0/, read_bytes("$fake/argv"), -1;
+    args_with_policy_are "$HOME/work" '' "$@"
+}
+args_with_policy_are() {
+    /usr/bin/perl -I "$tests" -MAgyeTest=read_bytes -MEncode=decode -MJSON::PP -e '
+        my ($fake, $out, $cwd, $extra, $prompt, $duration, $mode, $model, $effort, @native) = @ARGV;
         my @expected = ("-p=$prompt", "--output-format", "json", "--print-timeout", $duration);
         push @expected, ("--model", $model) if length $model;
         push @expected, ("--effort", $effort) if length $effort;
-        push @expected, ("--sandbox", "--mode", $sandbox, "--settings");
-        my $settings_bytes = $actual[@expected] // die "missing --settings argument\n";
-        my $settings = decode_json($settings_bytes);
-        my @deny = ("command(git push*)", "command(ssh*)", "command(scp*)", "command(sudo*)");
-        push @deny, ("write(*)", "edit(*)") if $sandbox eq "plan";
-        my $rules = $settings->{permissions}{deny};
-        die "wrong sandbox permissions\n" unless ref($rules) eq "ARRAY"
-            && join("\0", sort @$rules) eq join("\0", sort @deny);
-        push @expected, ($settings_bytes, @native);
-        die "fake agy argv mismatch\n" unless read_bytes("$fake/argv") eq join("\0", @expected, "");
+        my @allow = map { "command($_)" } (
+            qw(ls cat head tail wc grep rg pwd), "git status", "git diff", "git log", "git show",
+            split(/\n/, decode("UTF-8", $extra)),
+        );
+        push @allow, "write_file(" . decode("UTF-8", $cwd) . ")" if $mode eq "accept-edits";
+        my @deny = ("command(git push)", "command(ssh)", "command(scp)", "command(sudo)");
+        my $settings = JSON::PP->new->utf8->canonical->encode({ permissions => { allow => \@allow, deny => \@deny } });
+        push @expected, ("--sandbox", "--mode", $mode, "--settings", $settings, @native);
+        my $argv = read_bytes("$fake/argv");
+        die "fake agy argv mismatch for mode $mode\n" unless $argv eq join("\0", @expected, "");
         $expected[0] = "-p=<task.md>";
         die "saved cmd.txt mismatch\n" unless read_bytes("$out/cmd.txt") eq join("\n", "agy", @expected, "");
         die "saved task.md mismatch\n" unless read_bytes("$out/task.md") eq $prompt;
@@ -102,9 +104,35 @@ pass 'dry-run preserves native option order, an empty value, a lone dash and an 
 
 new_run
 run -m gemini-example -e unlisted --sandbox ws --timeout 1h30m task -- --add-dir 'native path' --agent=name
-args_are task 1h30m auto gemini-example unlisted --add-dir 'native path' --agent=name
+args_are task 1h30m accept-edits gemini-example unlisted --add-dir 'native path' --agent=name
 verify_run 0
 pass 'explicit model, effort, workspace sandbox, duration and native arguments reach agy in order'
+
+policy_dir="$HOME/work/policy target 目录"
+mkdir "$policy_dir"
+ln -s "$policy_dir" 'policy link'
+extra_commands=$(printf '%s\n' python3 'git grep' 'npm 测试')
+for tier in ws ro; do
+    case "$tier" in
+        ws) mode=accept-edits ;;
+        ro) mode=plan ;;
+    esac
+    set -- --sandbox "$tier" -C 'policy link' --allow-cmd '  python3  ' \
+        --allow-cmd='git grep' --allow-cmd python3 --allow-cmd cat --allow-cmd 'npm 测试' task
+    new_run
+    run "$@"
+    args_with_policy_are "$policy_dir" "$extra_commands" task 45m "$mode" '' ''
+    verify_run 0
+    printf '%s' "$policy_dir" >"$expected"
+    cmp "$expected" "$fake/cwd" && cmp "$expected" "$fake/models.cwd" || fail "$tier agy phases did not use the resolved directory"
+    cp "$out/cmd.txt" "$expected"
+    new_run
+    before=$(call_count)
+    status_is 0 run --dry-run "$@"
+    cmp "$expected" "$stdout" && test ! -s "$stderr" || fail "$tier dry-run changed the expected policy or argv"
+    test ! -e "$out" && test "$(call_count)" -eq "$before" || fail 'dry-run created artifacts or invoked agy'
+    pass "$tier argv, cmd.txt and dry-run preserve the exact modes and rules with a symlinked cwd and deduplicated extras"
+done
 
 printf '%s\n\377\n\n' '-leading prompt $HOME `uname` quote: "' >'task input'
 prompt=$(cat 'task input'; printf '@')
@@ -122,8 +150,8 @@ if grep -Fq 'leading prompt' "$out/events.jsonl"; then fail 'events exposed prom
 pass 'task-file preserves leading dash, newlines and non-UTF-8 bytes and native argv boundaries under -C'
 
 new_run
-run 'two words' '--dry-run' tail -- --add-dir 'another path'
-args_are 'two words --dry-run tail' 45m plan '' '' --add-dir 'another path'
+run 'two words' '--dry-run' '--allow-cmd' tail -- --add-dir 'another path'
+args_are 'two words --dry-run --allow-cmd tail' 45m plan '' '' --add-dir 'another path'
 verify_run 0
 new_run
 run <'task input'
@@ -149,12 +177,13 @@ cmp "$expected" "$stdout" && test ! -s "$stderr" || fail 'dry-run did not show t
 test ! -e "$out" && test "$(call_count)" -eq "$before" || fail 'dry-run created artifacts or invoked agy'
 (PATH=/usr/bin:/bin run --help)
 grep -iq 'usage:.*agye' "$stdout" || fail 'help did not show usage'
+grep -Fq -- '--allow-cmd PREFIX' "$stdout" || fail 'help did not show --allow-cmd PREFIX'
 test ! -e "$out" && test "$(call_count)" -eq "$before" || fail 'help created artifacts or invoked agy'
 pass 'dry-run and help work without agy and create no artifacts'
 
 usage --unknown
 grep -Fq -- '--unknown' "$stderr" || fail 'unknown option diagnostic lacks spelling'
-for option in -m --model -e --effort -C --cd --sandbox --task-file --out-dir --timeout; do usage "$option"; done
+for option in -m --model -e --effort -C --cd --sandbox --allow-cmd --task-file --out-dir --timeout; do usage "$option"; done
 usage --sandbox yolo task
 usage --task-file ''
 usage --out-dir '' task
@@ -164,6 +193,24 @@ usage --task-file 'missing task'
 usage -C 'missing dir' task
 usage --dry-run --cd 'task input' task
 pass 'unknown, missing, invalid and conflicting options fail with exit 64 before agy starts'
+
+usage --allow-cmd= task
+for prefix in '' '   ' 'git*' 'git(' 'git)' "$(printf 'git\nstatus')" \
+    "$(printf 'git\rstatus')" "$(printf 'git\tstatus')" "$(printf 'git\177')" \
+    "$(printf 'git\302\205status')" "$(printf 'git\342\200\250status')" '-python3' '  --settings  '; do
+    usage --allow-cmd "$prefix" task
+    grep -Fq -- '--allow-cmd' "$stderr" || fail 'invalid-prefix diagnostic omitted --allow-cmd'
+done
+for command in sh bash zsh dash ksh fish env eval exec xargs nohup sudo ssh scp; do
+    usage --allow-cmd "  $command arg  " task
+    grep -Fq -- '--allow-cmd' "$stderr" || fail "forbidden-prefix diagnostic omitted --allow-cmd for $command"
+done
+pass 'allow-cmd rejects empty, wildcard, parenthesized, control-containing, dash-leading and forbidden command prefixes'
+
+mkdir 'star*dir'
+usage --sandbox ws -C / task
+usage --sandbox ws -C 'star*dir' task
+pass 'workspace write rules reject the filesystem root and wildcard paths'
 
 native_diagnostic() {
     grep -Fq -- "${1%%=*}" "$stderr" || fail "native diagnostic lacks option $1"
@@ -182,9 +229,11 @@ native_usage() {
     native_diagnostic "$@"
     usage --dry-run task -- --agent example -- "$1"
     native_diagnostic "$@"
+    usage --allow-cmd python3 task -- --agent example "$1"
+    native_diagnostic "$@"
 }
 for option in -p --print --prompt --prompt-interactive -i --output-format --input-format \
-    --print-timeout --sandbox --mode --settings --dangerously-skip-permissions \
+    --print-timeout --sandbox --mode --settings --allow-cmd --no-allow-cmd --ALLOW-CMD --dangerously-skip-permissions \
     -c --continue --conversation -r --resume --no-sandbox --no-dangerously-skip-permissions \
     --Sandbox --SANDBOX; do
     for spelling in "$option" "$option=value"; do
@@ -195,7 +244,7 @@ native_usage --SANDBOX=false managed
 usage --dry-run task -- --settings='{}'
 pass 'reserved native options, including short aliases, case and no- variants, are rejected even after a second delimiter'
 
-for spelling in -sandbox -sandbox=false -mode=auto '-settings={}' -dangerously-skip-permissions \
+for spelling in -sandbox -sandbox=false -mode=auto '-settings={}' -allow-cmd -dangerously-skip-permissions \
     -output-format=text -print-timeout=0s -xp=1 -pvalue -mclaude; do
     native_usage "$spelling" unsupported
 done
@@ -371,6 +420,14 @@ for result in status error response missing-status missing-response structured-r
     pass "failed envelope ($result) records one $reason event and exits 70"
 done
 
+new_run
+diagnostic='jetski: no output produced — a tool required the "write_file" permission that headless mode cannot prompt for, so it was auto-denied.'
+(FAKE_STATUS=SUCCESS FAKE_RESULT=empty-response FAKE_STDERR="$diagnostic" status_is 70 run --sandbox ws task)
+verify_run 70 status
+cmp "$fake/result" "$out/result.json" && test ! -s "$out/last.txt" || fail 'auto-denied run changed result.json or produced a response'
+grep -Fxq "$diagnostic" "$out/stderr.log" || fail 'auto-denied diagnostic was lost'
+pass 'an auto-denied operation with a SUCCESS status and empty response still exits 70'
+
 for status in success OK cOmPlEtEd done; do
     new_run
     (FAKE_STATUS=$status FAKE_RESULT=missing-error run task)
@@ -394,6 +451,15 @@ for raw in 1 2 63 64 70 139; do
     cmp "$expected" "$out/last.txt" || fail 'numeric exit lost the envelope response'
     pass "agy process exit $raw maps to $mapped and is preserved in one exit event"
 done
+
+new_run
+(FAKE_RESULT=print-timeout FAKE_EXIT=3 status_is 3 run --timeout 500ms task)
+args_are task 500ms plan '' ''
+verify_run 3 exit 3
+cmp "$fake/result" "$out/result.json" || fail 'agy print-timeout changed the raw result.json'
+printf 'fake partial answer\n' >"$expected"
+cmp "$expected" "$out/last.txt" || fail 'agy print-timeout lost the partial response'
+pass 'agy print-timeout preserves the result and partial response and passes through exit 3'
 
 failure_tail_is() {
     tail_label=$1
@@ -445,12 +511,14 @@ AGYE_EFFORT=file-effort
 AGYE_SANDBOX=ws
 AGYE_TIMEOUT=40m
 AGYE_OK_STATUS=file-status
+AGYE_ALLOW_CMD=npm
 AGYE_SURPRISE=ignored
 DEFAULTS
 new_run
-(FAKE_STATUS=file-status run task)
-args_are task 40m auto gemini-file file-effort
+(FAKE_STATUS=file-status AGYE_ALLOW_CMD=python3 run task)
+args_are task 40m accept-edits gemini-file file-effort
 verify_run 0
+grep -Eq '^agye:.*AGYE_ALLOW_CMD' "$stderr" || fail 'allow-cmd was accepted in defaults.env'
 grep -Eq '^agye:.*AGYE_SURPRISE' "$stderr" || fail 'unknown key lacked a warning'
 new_run
 (AGYE_MODEL=gemini-env AGYE_EFFORT=env-effort AGYE_SANDBOX=ro AGYE_TIMEOUT=30s AGYE_OK_STATUS=env-status \
@@ -460,7 +528,7 @@ verify_run 0
 new_run
 (AGYE_MODEL=gemini-env AGYE_EFFORT=env-effort AGYE_SANDBOX=ro AGYE_TIMEOUT=30s AGYE_OK_STATUS=env-status \
     FAKE_STATUS=env-status run --model gemini-cli --effort cli-effort --sandbox ws --timeout 500ms task)
-args_are task 500ms auto gemini-cli cli-effort
+args_are task 500ms accept-edits gemini-cli cli-effort
 verify_run 0
 pass 'CLI overrides environment overrides defaults file and unknown file keys warn'
 

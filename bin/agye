@@ -6,7 +6,7 @@ use strict;
 use warnings;
 use B qw(svref_2object SVp_POK);
 use Cwd qw(abs_path);
-use Encode qw(decode encode _utf8_off);
+use Encode qw(decode encode FB_CROAK _utf8_off);
 use Fcntl qw(:DEFAULT :mode SEEK_SET SEEK_CUR);
 use File::Basename qw(basename);
 use File::Path qw(make_path);
@@ -29,16 +29,14 @@ my @defaults = qw(model effort sandbox out_root timeout ok_status);
 my %default_key = map { ('AGYE_' . uc($_)) => $_ } @defaults;
 my %managed_native_long = map { $_ => 1 } qw(
     print prompt prompt-interactive output-format input-format print-timeout
-    sandbox mode settings dangerously-skip-permissions continue conversation resume
+    sandbox mode settings dangerously-skip-permissions continue conversation resume allow-cmd
 );
 
-# Tentative agy behavior (spec U1–U3). Keep these defaults together.
 my $default_ok_status = 'success,ok,completed,done';
-my @deny_commands = ('command(git push*)', qw(command(ssh*) command(scp*) command(sudo*)));
-my %sandbox = (
-    ro => { mode => 'plan', deny => [@deny_commands, qw(write(*) edit(*))] },
-    ws => { mode => 'auto', deny => [@deny_commands] },
-);
+my %sandbox_mode = (ro => 'plan', ws => 'accept-edits');
+my @read_commands = (qw(ls cat head tail wc grep rg pwd), 'git status', 'git diff', 'git log', 'git show');
+my @deny_rules = map { "command($_)" } ('git push', qw(ssh scp sudo));
+my %blocked_allow_cmd = map { $_ => 1 } qw(sh bash zsh dash ksh fish env eval exec xargs nohup sudo ssh scp);
 
 # Preserve nohup and other inherited ignores. TERM always cancels a run.
 my @cancel_signals =
@@ -56,6 +54,26 @@ sub pending_cancellations {
 sub usage_error {
     print STDERR "agye: $_[0]\n";
     exit 64;
+}
+
+sub decode_rule_text {
+    my ($bytes, $label) = @_;
+    my $text = eval { decode('UTF-8', $bytes, FB_CROAK) };
+    usage_error("$label must be valid UTF-8") unless defined $text;
+    return $text;
+}
+
+sub allow_cmd_prefix {
+    my ($bytes) = @_;
+    my $prefix = decode_rule_text($bytes, 'value for --allow-cmd');
+    usage_error('value for --allow-cmd must not contain *, parentheses, or control characters')
+        if $prefix =~ /[\p{Cc}\v*()]/;
+    $prefix =~ s/\A\s+|\s+\z//g;
+    usage_error('expected a nonempty prefix for --allow-cmd') unless length $prefix;
+    usage_error("value for --allow-cmd must not start with '-'") if $prefix =~ /\A-/;
+    my ($command) = split /\s+/, $prefix, 2;
+    usage_error("--allow-cmd does not permit $command as the first word") if $blocked_allow_cmd{$command};
+    return $prefix;
 }
 
 sub check_model {
@@ -80,6 +98,10 @@ sub parse_args {
         my $arg = shift @head;
         if ($arg =~ /\A(?:--model|-m)=(.*)\z/s) {
             $opt{model} = $1;
+        } elsif ($arg =~ /\A--allow-cmd(?:=(.*))?\z/s) {
+            my $prefix = $1 // shift @head;
+            usage_error('missing value for --allow-cmd') unless defined $prefix;
+            push @{$opt{allow_cmd}}, allow_cmd_prefix($prefix);
         } elsif (exists $options{$arg}) {
             usage_error("missing value for $arg") unless @head;
             $opt{$options{$arg}} = shift @head;
@@ -662,7 +684,7 @@ sub main {
     $opt->{sandbox} //= 'ro';
     $opt->{timeout} //= '45m';
     $opt->{ok_status} //= $default_ok_status;
-    my $policy = $sandbox{$opt->{sandbox}} or usage_error('expected --sandbox ws or ro');
+    my $mode = $sandbox_mode{$opt->{sandbox}} or usage_error('expected --sandbox ws or ro');
     my $seconds = duration_seconds($opt->{timeout});
     usage_error('expected a positive Go duration for --timeout (for example 45m, 30s, 1h30m, 500ms)')
         unless defined($seconds) && $seconds > 0;
@@ -674,13 +696,24 @@ sub main {
 
     my $cwd = File::Spec->rel2abs($opt->{cd} // '.');
     usage_error("working directory must be a directory: $cwd") unless -d $cwd;
-    $cwd = abs_path($cwd) // $cwd;
+    my $real_cwd = abs_path($cwd);
+    $cwd = $real_cwd // $cwd;
+    my %seen;
+    my @allow_rules = map { "command($_)" }
+        grep { !$seen{$_}++ } (@read_commands, @{$opt->{allow_cmd} // []});
+    if ($opt->{sandbox} eq 'ws') {
+        usage_error('could not resolve the working directory for --sandbox ws') unless defined $real_cwd;
+        usage_error('working directory for --sandbox ws must not be / or contain *')
+            if $cwd eq '/' || index($cwd, '*') >= 0;
+        my $path = decode_rule_text($cwd, 'working directory for --sandbox ws');
+        push @allow_rules, "write_file($path)";
+    }
+    my $settings = $json->encode({ permissions => { allow => \@allow_rules, deny => \@deny_rules } });
     my @args = ('--output-format', 'json', '--print-timeout', $opt->{timeout});
     for my $name (qw(model effort)) {
         push @args, "--$name", $opt->{$name} if length($opt->{$name} // '');
     }
-    push @args, '--sandbox', '--mode', $policy->{mode},
-        '--settings', $json->encode({ permissions => { deny => $policy->{deny} } }), @$native;
+    push @args, '--sandbox', '--mode', $mode, '--settings', $settings, @$native;
     my $listing = join("\n", 'agy', '-p=<task.md>', @args) . "\n";
 
     my ($prompt, $source);
@@ -757,10 +790,11 @@ __DATA__
 Usage: agye [options] [--task-file FILE | task words...] [-- native args...]
   -m, --model MODEL       Pass --model to agy
   -e, --effort EFFORT     Pass --effort to agy
-      --sandbox MODE      ws | ro (default: ro)
+      --sandbox MODE      ws (accept-edits) | ro (plan, default)
+      --allow-cmd PREFIX  Add a command prefix to the headless allowlist (repeatable, CLI only)
   -C, --cd DIR            Run agy in DIR
       --task-file FILE    Read prompt from FILE (otherwise words or stdin)
       --out-dir DIR       Write run artifacts in DIR
       --timeout DUR       Positive Go duration for --print-timeout (default: 45m)
-      --dry-run           Print argv, one argument per line
+      --dry-run           Print argv including --settings, one argument per line
   -h, --help              Show usage
