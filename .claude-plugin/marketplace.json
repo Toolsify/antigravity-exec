@@ -1,7 +1,12 @@
 {
-  "name": "agye-local",
-  "owner": {"name": "local"},
+  "name": "antigravity-exec",
+  "owner": {"name": "Toolsify"},
+  "metadata": {"description": "Antigravity CLI headless execution for Claude Code."},
   "plugins": [
-    {"name": "agye", "source": "./"}
+    {
+      "name": "agye",
+      "source": "./",
+      "description": "Run the Antigravity CLI (agy) headless as a second engineer and save acceptance-ready run artifacts."
+    }
   ]
 }

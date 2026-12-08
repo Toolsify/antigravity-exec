@@ -1,7 +1,8 @@
 {
   "name": "agye",
-  "description": "以无头模式运行 Antigravity CLI 并保存可验收的任务产物。",
-  "author": {"name": "local"},
+  "description": "Run the Antigravity CLI (agy) headless as a second engineer and save acceptance-ready run artifacts.",
+  "author": {"name": "Toolsify"},
+  "repository": "https://github.com/Toolsify/antigravity-exec",
   "license": "MIT",
   "keywords": ["agy", "antigravity", "claude-code", "cli"]
 }

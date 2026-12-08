@@ -4,6 +4,7 @@
 use strict;
 use warnings;
 use Cwd qw(abs_path);
+use Encode qw(decode FB_CROAK);
 use Fcntl qw(S_ISDIR S_ISLNK S_ISREG);
 use File::Find qw(find);
 use File::Temp qw(tempdir);
@@ -42,6 +43,12 @@ sub check_version {
     }
 }
 
+sub check_no_han {
+    my ($path, $text) = @_;
+    die "$path contains unexpected Han characters\n"
+        if decode('UTF-8', $text, FB_CROAK) =~ /\p{Han}/;
+}
+
 sub read_json {
     my ($name) = @_;
     my $path = ".claude-plugin/$name";
@@ -49,6 +56,8 @@ sub read_json {
     my $object = eval { decode_json($text) };
     die "$path must contain a JSON object\n" unless ref($object) eq 'HASH';
     check_version($object, $path);
+    check_no_han($path, $text);
+    check_no_han($path, JSON::PP->new->utf8->encode($object));
     return $object;
 }
 
@@ -61,28 +70,40 @@ sub check_name {
 
 sub check_identity {
     my ($value, $label) = @_;
-    die "$label must contain only the name local\n"
-        unless ref($value) eq 'HASH' && keys(%$value) == 1 && ($value->{name} // '') eq 'local';
+    die "$label must contain only the name Toolsify\n"
+        unless ref($value) eq 'HASH' && keys(%$value) == 1 && ($value->{name} // '') eq 'Toolsify';
 }
 
+my $english_description = qr/\A(?=.*[A-Za-z]+ [A-Za-z]+)[\x20-\x7e]+\z/;
 my $plugin = read_json('plugin.json');
 check_name($plugin->{name}, 'agye');
 check_identity($plugin->{author}, 'plugin author');
+die "plugin.json must declare the public repository URL\n"
+    unless ($plugin->{repository} // '') eq 'https://github.com/Toolsify/antigravity-exec';
+my $description = $plugin->{description};
+die "plugin.json must have a one-line English description\n"
+    unless defined($description) && !ref($description) && $description =~ $english_description;
 die "plugin.json must declare the MIT license\n" unless ($plugin->{license} // '') eq 'MIT';
 my $keywords = $plugin->{keywords};
 die "plugin.json must declare the expected keywords\n"
     unless ref($keywords) eq 'ARRAY' && @$keywords == 4 && "@$keywords" eq 'agy antigravity claude-code cli';
 
 my $marketplace = read_json('marketplace.json');
-check_name($marketplace->{name}, 'agye-local');
+check_name($marketplace->{name}, 'antigravity-exec');
 check_identity($marketplace->{owner}, 'marketplace owner');
+my $metadata = $marketplace->{metadata};
+die "marketplace.json must describe the public marketplace\n"
+    unless ref($metadata) eq 'HASH'
+    && ($metadata->{description} // '') eq 'Antigravity CLI headless execution for Claude Code.';
 my $entries = $marketplace->{plugins};
 die "marketplace.json must contain one plugin entry\n"
     unless ref($entries) eq 'ARRAY' && @$entries == 1 && ref($entries->[0]) eq 'HASH';
 my $entry = $entries->[0];
 check_name($entry->{name}, $plugin->{name});
-die "marketplace plugin must contain the name and ./ source\n"
-    unless keys(%$entry) == 2 && ($entry->{source} // '') eq './';
+die "marketplace plugin must contain the name, ./ source and matching description\n"
+    unless keys(%$entry) == 3 && ($entry->{source} // '') eq './'
+    && ($entry->{description} // '') eq $description;
+print "ok - plugin and marketplace declare public release metadata\n";
 
 sub check_private_text {
     my ($path, $plugin_text) = @_;
@@ -111,9 +132,12 @@ sub check_private_text {
 
 my $readme = 'README.md';
 my $readme_zh_cn = 'README.zh-CN.md';
-for my $path (qw(install.sh defaults.env.example LICENSE), $readme, $readme_zh_cn) {
+my $spec = 'docs/spec.md';
+my $spec_zh_cn = 'docs/spec.zh-CN.md';
+for my $path (qw(install.sh defaults.env.example LICENSE), $readme, $readme_zh_cn, $spec, $spec_zh_cn) {
     check_private_text($path);
 }
+check_no_han('defaults.env.example', read_file('defaults.env.example'));
 for my $path (qw(bin/agye install.sh)) {
     die "$path must be executable\n" unless -f "$repo/$path" && -x _;
 }
@@ -170,7 +194,7 @@ die "$skill has unexpected frontmatter\n"
     unless keys(%skill_fields) == 3 && ($skill_fields{name} // '') eq 'task-run'
     && ($skill_fields{'allowed-tools'} // '') eq 'Bash, Read, Glob, Grep';
 die "$skill must have a one-line English description\n"
-    unless ($skill_fields{description} // '') =~ /\A(?=.*[A-Za-z]+ [A-Za-z]+)[\x20-\x7e]+\z/;
+    unless ($skill_fields{description} // '') =~ $english_description;
 print "ok - task-run skill declares its name, English description and allowed tools\n";
 
 my $command_text = read_file($command);
@@ -250,14 +274,20 @@ for my $variant (
         unless $text =~ /\A# [^\r\n]+\r?\n(?:[ \t]*\r?\n)*\Q$switch\E\r?$/m;
     die "$path contains forbidden attribution or a hardcoded branch name\n"
         if $text =~ /Co-Authored-By|Generated\s+with|\b(?:main|master)\s+branch\b/i;
+    if ($path eq $readme) {
+        $text =~ s/^\Q$switch\E\r?$//m;
+        check_no_han($path, $text);
+    }
 }
 print "ok - both READMEs link to each other directly below their titles\n";
 print "ok - both READMEs pass privacy, attribution and branch name checks\n";
 
-sub readme_structure {
+sub markdown_structure {
     my ($path, $text) = @_;
     my $headings = 0;
     my @languages;
+    my @sections;
+    my @prose;
     my $closing_fence;
     for my $line (split /\r?\n/, $text) {
         if (defined $closing_fence) {
@@ -267,21 +297,63 @@ sub readme_structure {
             my $marker = substr $fence, 0, 1;
             $closing_fence = qr/^ {0,3}\Q$fence\E\Q$marker\E*[ \t]*$/;
             push @languages, $language;
-        } elsif ($line =~ /^## /) {
-            ++$headings;
+            push @prose, '';
+        } else {
+            push @prose, $line;
+            ++$headings if $line =~ /^## /;
+            push @sections, $1 if $line =~ /^## ([0-9]+)\. /;
         }
     }
     die "$path contains an unclosed code fence\n" if defined $closing_fence;
-    return ($headings, \@languages);
+    return ($headings, \@languages, \@sections, join("\n", @prose));
 }
 
-my ($headings, $languages) = readme_structure($readme, $readme_text);
-my ($headings_zh_cn, $languages_zh_cn) = readme_structure($readme_zh_cn, $readme_zh_cn_text);
+my ($headings, $languages) = markdown_structure($readme, $readme_text);
+my ($headings_zh_cn, $languages_zh_cn) = markdown_structure($readme_zh_cn, $readme_zh_cn_text);
 die "READMEs must have the same number of level-two headings\n" unless $headings == $headings_zh_cn;
 print "ok - both READMEs have the same number of level-two headings\n";
 die "READMEs must have the same sequence of fenced code-block languages\n"
     unless @$languages == @$languages_zh_cn && join(' ', @$languages) eq join(' ', @$languages_zh_cn);
 print "ok - both READMEs have the same sequence of fenced code-block languages\n";
+
+my $spec_text = read_file($spec);
+my $spec_zh_cn_text = read_file($spec_zh_cn);
+my $spec_switch = '[简体中文](spec.zh-CN.md)';
+for my $variant (
+    [$spec, $spec_text, $spec_switch],
+    [$spec_zh_cn, $spec_zh_cn_text, '[English](spec.md)'],
+) {
+    my ($path, $text, $switch) = @$variant;
+    die "$path must place $switch on line 3 with a blank line after it\n"
+        unless $text =~ /\A# [^\r\n]+\r?\n\r?\n\Q$switch\E\r?\n\r?\n/;
+    die "$path contains forbidden attribution\n" if $text =~ /Co-Authored-By|Generated\s+with/i;
+}
+print "ok - both specs link to each other on line 3 and pass privacy and attribution checks\n";
+
+my ($spec_headings, $spec_languages, $spec_sections, $spec_prose) = markdown_structure($spec, $spec_text);
+my ($spec_headings_zh_cn, $spec_languages_zh_cn, $spec_sections_zh_cn) = markdown_structure($spec_zh_cn, $spec_zh_cn_text);
+die "specs must have the same 13 level-two headings in section order\n"
+    unless $spec_headings == 13 && $spec_headings == $spec_headings_zh_cn
+    && "@$spec_sections" eq join(' ', 1..13) && "@$spec_sections" eq "@$spec_sections_zh_cn";
+print "ok - both specs have 13 level-two headings with the same section numbers\n";
+die "specs must have the same sequence of fenced code-block languages\n"
+    unless @$spec_languages == @$spec_languages_zh_cn && "@$spec_languages" eq "@$spec_languages_zh_cn";
+print "ok - both specs have the same sequence of fenced code-block languages\n";
+
+for my $variant ([$readme, $readme_text, $spec], [$readme_zh_cn, $readme_zh_cn_text, $spec_zh_cn]) {
+    my ($path, $text, $expected) = @$variant;
+    my @targets = $text =~ /\]\(([^()\s]*\bdocs\/spec(?:\.zh-CN)?\.md)(?:#[^)\s]*)?\)/g;
+    die "$path must link to its matching spec ($expected)\n"
+        unless @targets && !grep { $_ ne $expected } @targets;
+}
+print "ok - both READMEs link to the matching spec\n";
+
+$spec_prose =~ s/^\Q$spec_switch\E$//m;
+for my $block (split /\n[ \t]*\n/, $spec_prose) {
+    $block =~ s/(?<![`\\])(`+)(?!`).*?(?<!`)\1(?!`)//gs;
+    check_no_han($spec, $block);
+}
+print "ok - English docs, plugin manifests and example defaults restrict Han characters\n";
 
 check_private_text($_, 1) for ($skill, $command);
 print "ok - shipped plugin text passes privacy, attribution, checkout path and model name checks\n";

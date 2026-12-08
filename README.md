@@ -12,7 +12,7 @@
 
 ```sh
 claude plugin marketplace add Toolsify/antigravity-exec
-claude plugin install agye@agye-local
+claude plugin install agye@antigravity-exec
 ```
 
 **Terminal CLI**

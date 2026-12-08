@@ -12,7 +12,7 @@
 
 ```sh
 claude plugin marketplace add Toolsify/antigravity-exec
-claude plugin install agye@agye-local
+claude plugin install agye@antigravity-exec
 ```
 
 **终端 CLI**
@@ -130,7 +130,7 @@ sh tests/run.sh
 
 ## 验证状态
 
-**自动化测试使用假的 `agy`。** 2026-12-08 使用一个免费账号对真实 `agy` 1.5.25 进行了探测。添加相应的 allow 规则后，`ws` 成功修改了代码并运行已授权的测试。`ro` 完成审查时工作区保持原样，收到改动任务时只产出计划。[接口规格](docs/spec.md)第 12 节还记录了无头模式的权限拒绝、TERM 取消、登录预检和打印超时。
+**自动化测试使用假的 `agy`。** 2026-12-08 使用一个免费账号对真实 `agy` 1.5.25 进行了探测。添加相应的 allow 规则后，`ws` 成功修改了代码并运行已授权的测试。`ro` 完成审查时工作区保持原样，收到改动任务时只产出计划。[接口规格](docs/spec.zh-CN.md)第 12 节还记录了无头模式的权限拒绝、TERM 取消、登录预检和打印超时。
 
 **真实 `agy` 待确认的事项**
 
@@ -141,7 +141,7 @@ sh tests/run.sh
 - 单横线长名、`--no-*`、短选项合并、别名、重复选项，以及环境变量或项目 settings 的覆盖行为。
 - `--add-dir` 是否扩大 `ws` 的可写范围，`--agent` 是否自带权限配置，`--log-file` 能否写任意路径。
 
-探测未记录模型 ID。`agy` 脱离进程组后的行为也有待确认，详见[接口规格](docs/spec.md)第 12 节。
+探测未记录模型 ID。`agy` 脱离进程组后的行为也有待确认，详见[接口规格](docs/spec.zh-CN.md)第 12 节。
 
 ## 许可证
 

@@ -1,247 +1,300 @@
-# agye 接口规格
+# agye interface specification
 
-`agye` 是 Claude Code 插件：把 Antigravity CLI（`agy`）当作 `cxe` 之外的第二个工程师，用同样的流程驱动
-（Claude 写 brief → 后台运行 → 读产物 → 验收）。主控始终是 Claude Code，`agy` 只干活。
+[简体中文](spec.zh-CN.md)
 
-本文件是交给 Codex 实现的唯一依据。标记说明：
+`agye` is a Claude Code plugin that uses the Antigravity CLI (`agy`) as a second engineer alongside `cxe`.
+It follows the same workflow. Claude writes the brief, runs the task in the background, reads the artifacts,
+and accepts the result. Claude Code stays in control throughout, and `agy` only executes the task.
 
-- **[已验证]**：已用 `agy` 1.5.25 在未登录状态下实测，或来自 cxe 源码。
-- **已实测 2026-12-08**：依据已登录的 `agy` 1.5.25 免费账号真机实测记录，覆盖范围见 §12。
-- **[待定]**：需要登录后进一步确认，实现集中放在表或常量里。
-- 登录前严禁运行 `agy -p`（会触发登录等待）。测试一律用假的 `agy`。
+This document is the sole implementation reference for Codex. The markers indicate the evidence behind each item.
 
-## 1. 命名与目录
+- **[verified]** indicates a probe with `agy` 1.5.25 while signed out, or a finding from the cxe source code.
+- **probed 2026-12-08** indicates a live probe with a signed-in free account on `agy` 1.5.25. See §12 for the scope.
+- **[open]** indicates an item to confirm after signing in. Keep the implementation in a table or constants.
+- Never run `agy -p` before signing in, as it will wait for sign-in. Always use a fake `agy` in tests.
 
-| 项 | 取值 |
+## 1. Naming and directory layout
+
+| Item | Value |
 |---|---|
-| 插件名 / 命令行 | `agye`（对应 cxe 的 `cxe`） |
-| 仓库位置 | `~/workspace/agye/`（本地 git 仓库，不 push） |
-| 配置 | `~/.config/agye/defaults.env`，环境变量前缀 `AGYE_` |
-| 运行产物根目录 | `~/.cache/agye/runs/<时间戳>-<pid>/` |
-| 实现语言 | `/usr/bin/perl` + 核心模块（含 `JSON::PP`），与 cxe 一致，不引第三方依赖 |
+| Plugin name / CLI | `agye` (corresponds to cxe's `cxe`) |
+| Repository location | [Toolsify/antigravity-exec](https://github.com/Toolsify/antigravity-exec) |
+| Configuration | `~/.config/agye/defaults.env`, with the environment variable prefix `AGYE_` |
+| Run artifact root | `~/.cache/agye/runs/<timestamp>-<pid>/` |
+| Implementation language | `/usr/bin/perl` with core modules including `JSON::PP`, matching cxe and using no third-party dependencies |
 
 ```
 agye/
-  .claude-plugin/plugin.json        # name=agye，不写 version，无个人姓名邮箱
-  .claude-plugin/marketplace.json   # name=agye-local，plugins[{name:agye, source:"./"}]
-  bin/agye                          # 主程序（Perl）
-  commands/agye.md                  # /agye:agye 手动命令
-  skills/task-run/SKILL.md          # /agye:task-run（cxe:task-run 的 agy 变体）
-  install.sh                        # 链接到 ~/.local/bin/agye，规则同 cxe 的 install.sh
+  .claude-plugin/plugin.json        # name=agye, omit version, no personal names or email addresses
+  .claude-plugin/marketplace.json   # name=antigravity-exec, plugins[{name:agye, source:"./"}]
+  bin/agye                          # main program (Perl)
+  commands/agye.md                  # /agye:agye manual command
+  skills/task-run/SKILL.md          # /agye:task-run (agy variant of cxe:task-run)
+  install.sh                        # links to ~/.local/bin/agye, following the rules of cxe's install.sh
   defaults.env.example
-  docs/spec.md                      # 本文件
-  tests/                            # fake-agy、run.sh、suite.sh、signal 测试、plugin.pl
-  LICENSE  README.md
+  docs/spec.md                      # interface specification (English, default)
+  docs/spec.zh-CN.md                 # interface specification (Simplified Chinese)
+  tests/                            # fake-agy, run.sh, suite.sh, signal tests, plugin.pl
+  LICENSE
+  README.md
+  README.zh-CN.md
 ```
 
-**验收复用 `cxe:task-accept`，本插件不带 task-accept。** 原因：它只读产物目录，不关心引擎；封装合成
-Codex 风格的 `turn.completed` 事件即可（见 §5）。它的修复环节写死了调 `cxe`，所以 agy 的 `NEEDS_FIX`
-由 Codex 修，这是预期行为。
+**Reuse `cxe:task-accept` for acceptance. This plugin omits its own task-accept.** The skill only reads the
+artifact directory and works independently of the engine. The wrapper only needs to synthesize a Codex-style
+`turn.completed` event (see §5). The repair step is hardcoded to call `cxe`, so Codex handles `NEEDS_FIX`
+results from agy as intended.
 
-派生说明：guardian（进程组守护）思路取自 cxe（MIT，Copyright (c) 2026 Toolsify）。凡逐段移植的代码，
-文件头保留原版权与 MIT 声明；仓库根放 LICENSE（MIT，版权行同时列出原作者）。
+The guardian (process-group supervisor) design comes from cxe (MIT, Copyright (c) 2026 Toolsify).
+Keep the original copyright and MIT notice in the header of any file containing directly ported code. Include
+`LICENSE` (MIT) at the repository root and list the original authors in its copyright lines.
 
-## 2. 命令行
+## 2. Command line
 
 ```
 agye [options] [--task-file FILE | task words...] [-- native args...]
-  -m, --model MODEL       传给 agy --model
-  -e, --effort EFFORT     传给 agy --effort（low|medium|high|xhigh|max，由 agy 自己校验）
-      --sandbox MODE      ws | ro        （默认 ro；没有 yolo）
-      --allow-cmd PREFIX  追加命令前缀到 allow 白名单，可重复指定，仅支持命令行，需 --sandbox ws
-  -C, --cd DIR            在 DIR 中运行 agy（agy 没有 -C，由封装 chdir）
-      --task-file FILE    从文件读提示词（否则取参数词，或 stdin）
-      --out-dir DIR       产物目录
-      --timeout DUR       agy 的 --print-timeout，Go duration 写法，默认 45m
-      --dry-run           打印 agy 的 argv（每行一个参数，包含最终 settings），不建产物、不启动
+  -m, --model MODEL       pass to agy --model
+  -e, --effort EFFORT     pass to agy --effort (low|medium|high|xhigh|max, validated by agy)
+      --sandbox MODE      ws | ro (default ro, no yolo)
+      --allow-cmd PREFIX  append a command prefix to the allowlist, repeatable, CLI only, requires --sandbox ws
+  -C, --cd DIR            run agy in DIR (the wrapper calls chdir because agy has no -C)
+      --task-file FILE    read the prompt from FILE (otherwise use task words or stdin)
+      --out-dir DIR       artifact directory
+      --timeout DUR       agy --print-timeout as a Go duration, default 45m
+      --dry-run           print agy argv (one argument per line, including final settings) without creating artifacts or launching agy
   -h, --help
 ```
 
-行为与 cxe 对齐的部分 **[已验证，来自 cxe 源码]**：
+Behavior shared with cxe (**[verified]** from the cxe source code).
 
-- 提示词来源三选一：参数词（空格拼接）、`--task-file`、stdin；同时给文件和参数词 → 用法错误。仅含空格、tab、CR、LF
-  的提示词算空，退出 64。
-- 选项解析到第一个非选项词为止，其后原样视为任务文本；`--` 之后全部是 native 参数，原样透传给 `agy`。
-- 未知选项、缺值、空路径、`-C` 指向非目录：退出 64，信息带 `agye:` 前缀。
-- 默认值优先级：命令行 > 环境变量 `AGYE_*` > defaults.env；未知键只警告。解析 defaults.env 时不做 shell 展开。
-- `--out-dir` 规则同 cxe：必须是真目录（不能是符号链接）；已存在保留文件名则拒绝；非空且权限不是 0700 则拒绝；
-  空目录自动 chmod 0700；所有文件 `O_EXCL` 创建，umask 0077。
+- Choose one prompt source from task words (joined with spaces), `--task-file`, or stdin. Providing both a file and
+  task words is a usage error. A prompt consisting only of spaces, tabs, CR, or LF counts as empty and exits with code 64.
+- Option parsing stops at the first non-option word. The remaining words are treated verbatim as task text.
+  Everything after `--` is a native argument and passes through to `agy` unchanged.
+- Unknown options, missing values, empty paths, and a `-C` path that is not a directory cause exit code 64 with a message
+  prefixed by `agye:`.
+- Default precedence is command line > `AGYE_*` environment variables > defaults.env. Unknown keys only produce a warning.
+  Parse defaults.env without shell expansion.
+- `--out-dir` follows the cxe rules. Require a real directory and reject symlinks. Reject a directory if it already
+  contains a reserved filename, or if it is nonempty and its mode is other than 0700. Set empty directories to 0700
+  automatically. Create all files with `O_EXCL` and umask 0077.
 
-**与 cxe 的差异：**
+**Differences from cxe**
 
-1. 沙箱只有 `ws`/`ro`，默认 `ro`（cxe 默认取决于 Codex 配置，agye 无此兜底，所以取最保守值）。不提供 yolo。
-2. 提示词走参数而不是 stdin：`agy -p` 必须带值，实测 `-p` 会把后面的 `--output-format` 当成提示词，退出 2
-   **[已验证]**。用 `-p=<提示词>` 的附着写法，避免提示词以 `-` 开头被误判（agy 自己的报错也推荐这个写法）。
-   - 提示词含 NUL 字节 → 退出 64；超过 128 KiB → 退出 64（macOS `ARG_MAX` 为 1 MiB，且提示词会出现在
-     `ps` 里，所以 brief 不得含密钥，这与全局预检规则一致）。
-   - `cmd.txt` 和 `--dry-run` 里用占位符 `-p=<task.md>` 代替提示词本身。
-3. native 参数护栏（按规范化名字判定，不做字面匹配）。agy 是 Go flag 风格，同一选项可写成 `-name`、`--name`、
-   `-name=value`、`--name=value`，同名选项后者覆盖前者，所以封装拼出的档位参数必须不可被 `--` 之后的内容覆盖。
-   对 `--` 之后的**每个**以 `-` 开头的元素，取第一个 `=` 之前的部分作为名字，依次判定，命中即退出 64：
-   - 以 `--` 开头：去掉前导 `--`、转小写；等于托管名，或等于 `no-` 加托管名 → 拒绝。托管名集合：
-     `print`、`prompt`、`prompt-interactive`、`output-format`、`input-format`、`print-timeout`、`sandbox`、`mode`、
-     `settings`、`dangerously-skip-permissions`、`continue`、`conversation`、`resume`、`allow-cmd`。
-   - 以单个 `-` 开头且名字恰好是「`-` 加一个字符」：字符为 `p`/`i`/`c`/`r`（`--print`/`--prompt-interactive`/
-     `--continue`/`--conversation` 的短别名）→ 拒绝；其他单字符原样放行（由 agy 自己报未定义）。
-   - 以单个 `-` 开头且名字多于一个字符（Go 风格单横线长名 `-sandbox=false`、短选项合并 `-xp`、粘连值 `-pfoo`）
-     → 一律拒绝，信息提示改用 `--long`、`-x value` 或 `-x=value`。单独的 `-` 视为位置参数，放行。
-   拒绝信息要带上选项名并说明该选项由 agye 管理或写法不被接受。其余（如 `--add-dir`、`--agent`、`--log-file`）
-   原样透传，放在封装自己的参数之后。这条是黑名单，U10 之后评估是否改成白名单。
-4. 模型护栏：`--model`/`AGYE_MODEL` 匹配 `/claude|sonnet|opus|fable/i` 时退出 64，除非设置 `AGYE_ALLOW_CLAUDE=1`。
-   这是落实已定决策「agy 里默认用 Gemini，不用 Claude 模型」。`--model`、`--effort`（含环境变量与 defaults.env
-   来源）的值不得以 `-` 开头，否则退出 64，避免它被拼进 agy 参数后吞掉或变成另一个选项。
-5. 新增 `--timeout`，默认 45m（cxe 没有；`agy -p` 默认 `0s` 即无限等待，后台任务不能无限挂着）。
-   值必须是严格大于 0 的 Go duration（含 `AGYE_TIMEOUT` 与 defaults.env 来源）；`0`、`0s`、`0.0s`、负值 → 退出 64。
+1. The sandbox offers only `ws` and `ro`, with `ro` as the default. cxe takes its default from the Codex configuration.
+   agye has no such fallback and uses the most restrictive mode. There is no yolo mode.
+2. Pass the prompt as an argument. `agy -p` requires a value. A probe showed that a bare `-p` treats the following
+   `--output-format` as the prompt and exits with code 2 **[verified]**. Use the attached form `-p=<prompt>` so
+   prompts starting with `-` are parsed correctly. agy's own error message also recommends this form.
+   - Exit with code 64 if the prompt contains a NUL byte or exceeds 128 KiB. macOS has a 1 MiB `ARG_MAX` and the prompt
+     is visible in `ps`, so the brief must contain no secrets, in line with the global preflight rules.
+   - Substitute the placeholder `-p=<task.md>` for the prompt in `cmd.txt` and `--dry-run` output.
+3. The native argument guard uses normalized names. agy uses Go-style flags, so `-name`, `--name`, `-name=value`,
+   and `--name=value` are equivalent forms. The last occurrence wins, so arguments after `--` must never override
+   the wrapper's managed flags. For **each** element after `--` that starts with `-`, take the part before the
+   first `=` as the name. Apply the following rules in order and exit with code 64 on a rejected form.
+   - For a name beginning with `--`, strip the leading `--` and convert it to lowercase. Reject it if it equals a
+     managed name, either alone or with the prefix `no-`. The managed names are `print`, `prompt`,
+     `prompt-interactive`, `output-format`, `input-format`, `print-timeout`, `sandbox`, `mode`, `settings`,
+     `dangerously-skip-permissions`, `continue`, `conversation`, `resume`, and `allow-cmd`.
+   - For a name consisting of a single `-` followed by one character, reject `p`, `i`, `c`, and `r` (short
+     aliases for `--print`, `--prompt-interactive`, `--continue`, and `--conversation`). Pass through other
+     single-character options unchanged so agy can report undefined options itself.
+   - For a name starting with a single `-` followed by more than one character, reject all forms, including
+     Go-style single-dash long names such as `-sandbox=false`, combined short options such as `-xp`, and
+     attached values such as `-pfoo`. Tell the user to use `--long`, `-x value`, or `-x=value`.
+     Pass through a standalone `-` as a positional argument.
+   The rejection message must name the option and explain that agye manages it or that the form is unsupported.
+   Pass through all other arguments unchanged after the wrapper's own arguments. These include `--add-dir`,
+   `--agent`, and `--log-file`. This is a blocklist. Evaluate whether to switch to an allowlist after U10.
+4. The model guard exits with code 64 when `--model` or `AGYE_MODEL` matches `/claude|sonnet|opus|fable/i`, unless
+   `AGYE_ALLOW_CLAUDE=1` is set. This enforces the decision to use Gemini models in agy by default and exclude
+   Claude models unless explicitly allowed. Exit with code 64 if a `--model` or `--effort` value starts with `-`,
+   including values from the environment or defaults.env. This prevents agy from swallowing the value or treating
+   it as a separate option.
+5. `--timeout` is new and defaults to 45m. cxe has no equivalent. `agy -p` defaults to `0s` and waits indefinitely,
+   so background tasks need a limit. Require a strictly positive Go duration, including values from `AGYE_TIMEOUT`
+   and defaults.env. Values such as `0`, `0s`, `0.0s`, and negative durations cause exit code 64.
 
-## 3. 执行流程（顺序固定）
+## 3. Execution flow (fixed order)
 
-1. 解析参数与默认值，校验（失败 64，此时尚未建产物）。
-2. `--dry-run`：打印 argv，退出 0。
-3. 屏蔽取消信号，建产物目录并创建 §5 的文件，打印 `agye: out-dir: <dir>` 到 stderr。
-4. 写 `cmd.txt`，保存 `task.md`（读 stdin 时仍要响应取消信号，实现同 cxe 的轮询读法）。
-5. **登录预检**（§7）。失败 → 记 `turn.failed`，退出 69，不启动 `agy -p`。
-6. 启动 guardian 与 agy 子进程（§6），子进程 stdin 重定向到 `/dev/null`，stdout 写入 `result.json`，
-   stderr 写入 `stderr.log`。
-7. 等待结束；按 §8 判定；写 `last.txt`、`events.jsonl` 末行、`exit.code`。
-8. stderr 打印 `agye: exit <code>; last: <dir>/last.txt`；失败时附 stderr 尾部（最多 10 行、2048 字节，
-   控制字符替换为 `?`，规则同 cxe）。stdout 是 TTY 时回显 `last.txt`。
+1. Parse and validate the arguments and defaults. Exit with code 64 on failure before creating any artifacts.
+2. For `--dry-run`, print argv and exit with code 0.
+3. Block cancellation signals, create the artifact directory and the files in §5, and print `agye: out-dir: <dir>`
+   to stderr.
+4. Write `cmd.txt` and save `task.md`. Use the same polling approach as cxe so that reads from stdin remain
+   responsive to cancellation signals.
+5. Run the **sign-in precheck** (§7). If it fails, record `turn.failed` and exit with code 69 without starting `agy -p`.
+6. Start the guardian and the agy child process (§6). Redirect the child's stdin to `/dev/null`, stdout to
+   `result.json`, and stderr to `stderr.log`.
+7. Wait for the run to finish, evaluate it under §8, and write `last.txt`, the final line of `events.jsonl`,
+   and `exit.code`.
+8. Print `agye: exit <code>; last: <dir>/last.txt` to stderr. On failure append the tail of stderr, up to 10 lines and
+   2048 bytes, replacing control characters with `?` as in cxe. Echo `last.txt` when stdout is a TTY.
 
-## 4. 拼出的 agy 参数
+## 4. Generated agy arguments
 
 ```
-agy -p=<提示词> --output-format json --print-timeout <DUR>
+agy -p=<prompt> --output-format json --print-timeout <DUR>
     [--model M] [--effort E]
-    <沙箱档位参数> --settings '<JSON>'
-    <native 参数...>
+    <sandbox mode args> --settings '<JSON>'
+    <native args...>
 ```
 
-| 档位 | 参数 | 用途与写入权限 |
+| Mode | Arguments | Purpose and write permissions |
 |---|---|---|
-| `ro` | `--sandbox --mode plan` | 调查和审查。以 `plan` 模式和 allow 白名单执行只读策略，运行后检测工作区变化。 |
-| `ws` | `--sandbox --mode accept-edits` | 修改工作区代码并运行已授权的测试。允许 `write_file(<工作区真实路径>)`。 |
+| `ro` | `--sandbox --mode plan` | Investigation and review. Use `plan` mode and the allowlist to apply the read-only policy, then detect workspace changes after the run. |
+| `ws` | `--sandbox --mode accept-edits` | Edit workspace code and run authorized tests. Allow `write_file(<real workspace path>)`. |
 
-`--settings` 以 `{"permissions":{"allow":[...],"deny":[...]}}` 注入会话级权限。JSON 使用 canonical 编码，`cmd.txt` 和
-`--dry-run` 都显示最终的 settings。
+`--settings` injects session-level permissions as `{"permissions":{"allow":[...],"deny":[...]}}`. Encode the JSON in
+canonical form and show the final settings in both `cmd.txt` and `--dry-run` output.
 
-- 两个档位的 allow 都从内置只读命令开始，顺序为 `ls`、`cat`、`head`、`tail`、`wc`、`grep`、`pwd`、
-  `git status`、`git diff`、`git log`、`git show`。每项采用 `command(<命令前缀>)` 语法，前缀可包含子命令。
-- allow 规则只匹配命令前缀，参数仍由命令处理。OS 沙箱允许写入工作区，因此在 `ro` 下，`git diff`、`git log`、
-  `git show` 仍能通过 `--output=<文件>` 写入工作区。运行后将 `git status --short`（非 Git 工作区使用文件清单）
-  与启动前的基线比较，并将差异报告为可能违反 `ro`。基线比较属于检测性控制，无法硬性保证工作区不被写入。
-- `--allow-cmd PREFIX` 需要 `--sandbox ws`，有效档位为 `ro`（含默认值）时退出 64。OS 沙箱允许写入工作区，额外的
-  命令授权会削弱 `ro` 的只读约束。重复指定可逐项追加 `command(PREFIX)`，也可写成 `--allow-cmd=PREFIX`。前缀须为
-  有效 UTF-8，去掉首尾空白后，重复值保留首次出现的顺序，已内置的前缀保持在原位。空值、含 `*`、`(`、`)`、换行或
-  其他控制字符的值、以 `-` 开头的值均退出 64。
-  按空白分词后，取首词的 basename 并忽略大小写，若为 `sh`、`bash`、`zsh`、`dash`、`ksh`、`fish`、`env`、`eval`、
-  `exec`、`xargs`、`nohup`、`sudo`、`ssh`、`scp`、`csh`、`tcsh`、`ash`、`mksh`、`yash`、`rc`、`command`、
-  `builtin`、`timeout`、`stdbuf`、`nice`、`time`、`doas`、`su`、`busybox` 或 `setsid`，则退出 64。
-  开头两个词为 `git push` 时也退出 64，对应的 deny 规则优先。
-  该选项只在封装层的命令行生效，使用时放在提示词和 native 分隔符 `--` 之前。
-  首词阻止列表并不穷尽所有风险。`find`、`awk`、`sed`、`make`、`npm`、`npx`、`python3 -c` 和 `rg --pre`
-  等前缀仍能执行任意命令。在 `ws` 下添加任何 `--allow-cmd` 都应视为允许在 OS 沙箱内任意执行，必须由用户审慎选择。
-  例如，需要 ripgrep 时，可在 `ws` 下显式传入 `--allow-cmd rg`。
-- `ws` 的 allow 最后一项是 `write_file(<工作区真实路径>)`，覆盖该目录下的文件。路径是 `-C` 目录（缺省为当前目录）
-  经过 `abs_path` 解析后的结果。无法解析、路径为 `/`、含 `(`、`)`、`*` 或任何控制字符，或并非有效 UTF-8 时退出 64。
-  工作区等于 `$HOME` 或 passwd 记录中的家目录，或为任一的祖先目录时，`ws` 也退出 64。比较时两个家目录分别用
-  `abs_path` 解析，无法解析时使用原值。家目录的子目录仍可用。`ro` 不生成 `write_file` 规则，不受这些规则路径限制。
-- 实测使用前缀 allow 规则 `command(cat)` 时，复合命令 `cat f; touch x`、重定向 `cat f > g` 和命令替换
-  `cat $(touch x; echo f)` 均被自动拒绝（`auto-denied`），没有创建文件。
-- 两个档位的 deny 均为 `command(git push)`、`command(ssh)`、`command(scp)`、`command(sudo)`。规则前缀不含通配符。
-  `command(git push)` 实测拦截直接调用。allow 为 `command(git push origin)`、deny 为 `command(git push)` 时，deny 优先，
-  push 被拒绝，远程没有任何 refs。经过 shell 包装的命令能绕过这一条 deny。安全边界主要靠 allow 白名单和 OS 沙箱，
-  deny 提供额外防护。OS 沙箱实测无网络，并阻止写入 `.git/index.lock`、读取 `~/.ssh`。
+- Both modes start their allowlist with these built-in read-only commands in order. The commands are `ls`, `cat`,
+  `head`, `tail`, `wc`, `grep`, `pwd`, `git status`, `git diff`, `git log`, and `git show`. Each entry uses
+  `command(<command prefix>)` syntax. Prefixes may include subcommands.
+- Allow rules only match command prefixes. The command still processes its arguments. The OS sandbox allows writes
+  to the workspace, so `git diff`, `git log`, and `git show` can still write to it with `--output=<file>` in `ro`.
+  After the run, compare `git status --short` (or a file inventory for non-Git workspaces) with the baseline captured
+  before launch and report differences as a possible `ro` violation. The baseline comparison detects changes.
+  It provides no guarantee against workspace writes.
+- `--allow-cmd PREFIX` requires `--sandbox ws`. Exit with code 64 if the effective mode is `ro`, including by
+  default. Since the OS sandbox permits workspace writes, granting additional commands would weaken the `ro` policy.
+  Repeat the option to append `command(PREFIX)` entries one at a time. The `--allow-cmd=PREFIX` form also works.
+  Require valid UTF-8 and trim leading and trailing whitespace. Deduplicate values in first-seen order and keep
+  built-in prefixes in their original positions. Exit with code 64 for empty values, values containing `*`, `(`, `)`,
+  newlines or other control characters, and values starting with `-`.
+  Split the prefix on whitespace and take the basename of the first word, ignoring case. Exit with code 64 for
+  `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`, `env`, `eval`, `exec`, `xargs`, `nohup`, `sudo`, `ssh`, `scp`,
+  `csh`, `tcsh`, `ash`, `mksh`, `yash`, `rc`, `command`, `builtin`, `timeout`, `stdbuf`, `nice`, `time`,
+  `doas`, `su`, `busybox`, and `setsid`. Also exit with code 64 if the first two words are `git push`, as the
+  corresponding deny rule takes precedence.
+  This option only takes effect on the wrapper's command line. Place it before the prompt and the native separator `--`.
+  The first-word blocklist covers only some risks. Prefixes such as `find`, `awk`, `sed`, `make`, `npm`, `npx`,
+  `python3 -c`, and `rg --pre` can still run arbitrary commands. Treat any use of `--allow-cmd` in `ws` as
+  permission for arbitrary execution within the OS sandbox. The user must choose such permissions deliberately.
+  For example, pass `--allow-cmd rg` explicitly in `ws` when ripgrep is needed.
+- The last `ws` allow entry is `write_file(<real workspace path>)`, which covers files under that directory. Resolve
+  the `-C` directory (or the current directory by default) with `abs_path`. Exit with code 64 if the path cannot be
+  resolved, is `/`, contains `(`, `)`, `*`, or a control character, or is invalid UTF-8. Also exit with code 64
+  in `ws` if the workspace is `$HOME`, the home directory in the passwd record, or an ancestor of either. Resolve
+  each home directory independently with `abs_path` for comparison, falling back to the original value if resolution
+  fails. Subdirectories of home directories are allowed. `ro` generates no `write_file` rule and is exempt from
+  these path restrictions.
+- With the allow prefix `command(cat)`, a probe found that the compound command `cat f; touch x`, the redirection
+  `cat f > g`, and the command substitution `cat $(touch x; echo f)` were all denied automatically
+  (`auto-denied`). No files were created.
+- Both modes deny `command(git push)`, `command(ssh)`, `command(scp)`, and `command(sudo)`. Rule prefixes contain
+  no wildcards. A probe showed that `command(git push)` blocks a direct invocation. With `command(git push origin)`
+  allowed and `command(git push)` denied, the deny rule took precedence. The push was denied and the remote
+  had no refs. A command run through a shell can bypass this deny rule. The allowlist and OS sandbox provide
+  the primary security boundary, and the deny rules provide additional protection. Probes found that the OS
+  sandbox blocks network access, writes to `.git/index.lock`, and reads from `~/.ssh`.
 
-固定带 `--output-format json`：只有单个 JSON 信封（`conversation_id, status, response, error,
-duration_seconds, num_turns, usage{...}, finished_reason`）**[已验证字段，来自两次未登录的失败信封]**。
+Always pass `--output-format json` to receive a single JSON envelope
+(`conversation_id, status, response, error, duration_seconds, num_turns, usage{...}, finished_reason`).
+The fields are **[verified]** from two signed-out failure envelopes.
 
-### 免费账号限制
+### Free account limits
 
-- `agy` 1.5.25 免费账号使用 `--mode auto` 会打印警告并回退到默认模式。`ws` 使用 `accept-edits`，配合 `write_file` 和命令的
-  allow 规则，实测可以修复代码并运行测试。
-- 无头模式无法弹出权限询问，缺少 allow 规则时会自动拒绝 `write_file` 或 `command`。`agy` 可能退出 0 并返回
-  `status:"SUCCESS"`、空 `response`，同时在 stderr 记录 `auto-denied`。`agye` 遇到空响应按 §8 退出 70。
-- `write_file` 规则要求真实路径。macOS 上，实测 `/var/...` 的规则不生效，应该使用解析后的 `/private/var/...`。
-- 验收需要运行白名单以外的命令时，在 `--sandbox ws` 下仅为所需的命令前缀逐个传入 `--allow-cmd`，例如
-  `agye --sandbox ws --allow-cmd python3 --task-file brief.md`。允许 `python3` 等解释器即允许在 OS 沙箱能力范围内运行
-  任意代码。agy 官方文档禁止 `command(*)`、`write_file(*)`、`write_file(/)` 这样的宽泛授权。
+- On `agy` 1.5.25, using `--mode auto` with a free account prints a warning and falls back to the default mode.
+  `ws` uses `accept-edits`. With `write_file` and command allow rules, a probe showed that it can repair code
+  and run tests.
+- Headless mode cannot display a permission prompt. It automatically denies `write_file` or `command` without an
+  allow rule. `agy` can exit with code 0, returning `status:"SUCCESS"` and an empty `response` while logging
+  `auto-denied` to stderr. For an empty response, `agye` exits with code 70 under §8.
+- A `write_file` rule needs a real path. In a macOS probe, rules using `/var/...` had no effect. Use the resolved
+  `/private/var/...` path.
+- If acceptance requires a command outside the allowlist, pass each required prefix via its own `--allow-cmd`
+  under `--sandbox ws`, as in `agye --sandbox ws --allow-cmd python3 --task-file brief.md`. Allowing an
+  interpreter such as `python3` permits arbitrary code execution within the capabilities of the OS sandbox.
+  The official agy documentation prohibits broad grants such as `command(*)`, `write_file(*)`, and `write_file(/)`.
 
-## 5. 产物与事件（与 cxe 兼容，外加一个）
+## 5. Artifacts and events (cxe-compatible, with one additional artifact)
 
-| 文件 | 内容 |
+| File | Contents |
 |---|---|
-| `task.md` | 提示词原文 |
-| `cmd.txt` | 最终 argv，每行一个，包含 `--settings` 的 JSON，提示词用占位符 |
-| `result.json` | **agye 独有**：agy stdout 原样（信封） |
-| `events.jsonl` | 合成事件，见下 |
-| `last.txt` | 成功：信封里 `response`；失败：有 `response` 就写，没有则为空 |
-| `stderr.log` | agy 的 stderr；预检失败时包含预检输出 |
-| `exit.code` | 数字加换行；**无论怎么结束都必须写完整**（含被信号取消） |
+| `task.md` | Original prompt |
+| `cmd.txt` | Final argv, one argument per line, including the `--settings` JSON and a placeholder for the prompt |
+| `result.json` | **Specific to agye.** Raw agy stdout (the envelope) |
+| `events.jsonl` | Synthetic events described below |
+| `last.txt` | On success, the envelope's `response`. On failure, write the `response` if present, or leave the file empty. |
+| `stderr.log` | agy stderr, including precheck output if the precheck fails |
+| `exit.code` | A number followed by a newline. **Always write the complete file**, including on cancellation by signal. |
 
-`events.jsonl`（逐行 JSON）：
+`events.jsonl` contains one JSON object per line.
 
 ```
-{"type":"run.started","engine":"agy","run":"<out-dir 的目录名>","cwd":"…","model":"…|null","sandbox":"ws|ro"}
+{"type":"run.started","engine":"agy","run":"<out-dir basename>","cwd":"…","model":"…|null","sandbox":"ws|ro"}
 {"type":"turn.completed","engine":"agy","run":"…","conversation_id":"…","status":"…","finished_reason":"…","duration_seconds":0,"num_turns":0,"usage":{…}}
 {"type":"turn.failed","engine":"agy","run":"…","reason":"precheck|status|exit|parse|timeout|signal","status":"…","error":"…"}
 ```
 
-- `turn.completed` 只在 §8 判定成功时写，且只写一次；失败写 `turn.failed`；被 SIGKILL 杀死则两者都没有——
-  这正是 `cxe:task-accept` 要求的「找不到本次的 `turn.completed` → BLOCKED」。
-- `run` 字段用于证明该事件属于本次运行。
-- 事件里不放提示词原文，不放环境变量，不放 `result.json` 以外的敏感信息。
+- Write `turn.completed` only once and only on success under §8. Write `turn.failed` on failure. SIGKILL
+  leaves neither event, so `cxe:task-accept` returns `BLOCKED` when it finds no `turn.completed` for this run.
+- The `run` field proves that the event belongs to the current run.
+- Omit the original prompt and environment variables from events. Keep sensitive information in `result.json` only.
 
-## 6. 进程控制（与 cxe 的 guardian 行为一致 **[已验证，来自 cxe 源码]**）
+## 6. Process control (matches the cxe guardian, **[verified]** from the cxe source code)
 
-- 单独的 guardian 进程建立自己的进程组；agy 及其所有子孙进程加入该组；wrapper 退出前保证整组被清理。
-- 收到 HUP/INT/QUIT/TERM：转发给整个进程组；2 秒宽限后 KILL。`exit.code` 记 `128+信号号`（129/130/131/143），
-  KILL 升级记 137。继承来的 `nohup` 式 HUP 忽略要保留；TERM 永远视为取消。
-- 取消信号在整个收尾阶段保持屏蔽，保证 `exit.code` 不会写一半。
-- guardian 与 wrapper 之间用管道握手；wrapper 在 guardian 就绪前不启动 agy。
-- 额外的**看门狗**：墙钟超过 `--timeout` + 60 秒仍未结束 → 按取消流程 TERM→2s→KILL，退出 124。
-  原因：`--print-timeout` 管不到登录阶段 **[已验证：加了 `--print-timeout 5s` 仍然挂起]**。
-- 有未结束的写入时同一仓库不得并行，这条由 skill 层负责，不在 `agye` 内部实现。
+- A separate guardian process creates its own process group. agy and all its descendants join that group.
+  The wrapper ensures that the whole group is cleaned up before it exits.
+- Forward HUP, INT, QUIT, and TERM to the entire process group and send KILL after a two-second grace period.
+  Record `128+N` in `exit.code` for signal number N (129/130/131/143), or 137 for escalation to KILL.
+  Preserve an inherited `nohup`-style HUP ignore disposition. Always treat TERM as cancellation.
+- Keep cancellation signals blocked throughout cleanup to ensure a complete write of `exit.code`.
+- The guardian and wrapper use a pipe for the handshake. The wrapper starts agy only after the guardian is ready.
+- An additional **watchdog** starts the cancellation sequence (TERM → 2s → KILL) and exits with code 124 if the run
+  is still active after `--timeout` plus 60 seconds of wall time. `--print-timeout` does not cover sign-in
+  (**[verified]** by a hang despite `--print-timeout 5s`).
+- The skill layer prevents parallel runs in the same repository while a write is still in progress. `agye` itself
+  does not implement this restriction.
 
-## 7. 登录预检
+## 7. Sign-in precheck
 
-- 命令：`agy models`（**[已验证]** 未登录时约 2 秒内输出 `Error: Please sign in…` 并退出 1；
-  登录后的成功输出与退出码 **[待定]**）。
-- 预检自带 15 秒看门狗，超时按进程组清理；预检输出写入 `stderr.log`，不进 `last.txt`。
-- 通过条件：退出 0。其余（退出非 0、超时、`agy` 不存在）一律失败：退出 69（`agy` 不存在退出 127），
-  stderr 给出一行指引：`agye: not signed in to agy; run 'agy' interactively to sign in`。
-- 预检是**强制**步骤，没有关闭开关；这是因为未登录的 `agy -p` 会挂起而不是报错退出。
-- 预检失败时 skill 层的处理：暂停并如实报告，**不**自动改派 Codex、不重试。
+- Run `agy models`. When signed out, it prints `Error: Please sign in…` within about two seconds and exits
+  with code 1 (**[verified]**). The successful output and exit code after sign-in are **[open]**.
+- The precheck has its own 15-second watchdog and cleans up the process group on timeout. Write precheck output
+  to `stderr.log` and omit it from `last.txt`.
+- Exit code 0 passes the precheck. A nonzero exit, timeout, or missing `agy` fails it. Exit with code 69 for
+  failure, or 127 if `agy` is missing, and print this line to stderr.
+  `agye: not signed in to agy; run 'agy' interactively to sign in`.
+- The precheck is **mandatory** and has no off switch because `agy -p` hangs when signed out instead of exiting
+  with an error.
+- On precheck failure, the skill pauses and reports what happened. It neither reassigns the task to Codex
+  automatically nor retries.
 
-## 8. 结果判定（失败即关闭 / fail-closed）
+## 8. Result evaluation (fail-closed)
 
-只在以下全部满足时判成功（退出 0）：
+Declare success (exit code 0) only when all of these conditions hold.
 
-1. 没有被信号取消，看门狗没触发，agy 退出码为 0；
-2. `result.json` 是合法 JSON 对象；
-3. `status`（忽略大小写）属于默认集合 `success|ok|completed|done`，可用 `AGYE_OK_STATUS`（逗号分隔）覆盖。
-   真机实测观察到 `SUCCESS`，该状态仍需满足其余条件。
-4. `error` 为空或缺失；
-5. `response` 去掉空白后非空。
+1. No signal canceled the run, the watchdog did not fire, and agy exited with code 0.
+2. `result.json` is a valid JSON object.
+3. `status` matches the default set `success|ok|completed|done` case-insensitively. The comma-separated
+   `AGYE_OK_STATUS` can override this set. Live probes observed `SUCCESS`, which still has to meet the
+   remaining conditions.
+4. `error` is empty or absent.
+5. `response` is nonempty after trimming whitespace.
 
-退出码映射（优先级自上而下，取第一个命中）：
+Use the first matching exit code in order from top to bottom.
 
-| 退出码 | 含义 |
+| Exit code | Meaning |
 |---|---|
-| 128+N | 被信号 N 取消（HUP/INT/QUIT/TERM 为 129/130/131/143；KILL 升级为 137） |
-| 124 | 看门狗超时 |
-| 127 | 找不到 `agy` |
-| 69 | 登录预检失败 |
-| 64 | 用法错误（沿用 cxe） |
-| 74 | 封装自身的 I/O、guardian 故障（沿用 cxe） |
-| 1–63 | 原样透传 agy 的非 0 退出码（实测 2 为参数用法错误，3 为 `--print-timeout` 到期）。超出此范围按 70 处理，真实值写进事件。 |
-| 70 | agy 退出 0，但 §8 判定不成功（status 不对、有 error、响应为空、JSON 不合法） |
-| 0 | 成功 |
+| 128+N | Canceled by signal N (129/130/131/143 for HUP/INT/QUIT/TERM, 137 for escalation to KILL) |
+| 124 | Watchdog timeout |
+| 127 | `agy` not found |
+| 69 | Sign-in precheck failed |
+| 64 | Usage error (as in cxe) |
+| 74 | Wrapper I/O or guardian failure (as in cxe) |
+| 1–63 | Pass through agy's nonzero exit code unchanged. Probes observed 2 for argument usage errors and 3 when `--print-timeout` expired. Map codes outside this range to 70 and record the real value in the event. |
+| 70 | agy exited with code 0 and failed evaluation under §8 (unexpected status, error present, empty response, or invalid JSON) |
+| 0 | Success |
 
-## 9. 配置文件
+## 9. Configuration file
 
-`defaults.env.example`（全部注释掉，供用户取消注释）：
+`defaults.env.example` leaves every entry commented out for users to uncomment.
 
 ```
-# AGYE_MODEL=<登录后用 agy models 查到的 Gemini 模型 id>
+# AGYE_MODEL=<Gemini model ID listed by agy models after login>
 # AGYE_EFFORT=
 # AGYE_SANDBOX=ws
 # AGYE_OUT_ROOT=/absolute/path/to/runs
@@ -249,86 +302,108 @@ duration_seconds, num_turns, usage{...}, finished_reason`）**[已验证字段�
 # AGYE_OK_STATUS=success,ok,completed,done
 ```
 
-`AGYE_MODEL` 默认不填：模型 id 要登录后才能查到 **[待定]**。
+`AGYE_MODEL` is unset by default. Model IDs can only be looked up after signing in **[open]**.
 
-## 10. 插件层（skill 与命令）
+## 10. Plugin layer (skill and command)
 
-`/agye:task-run` 以 `cxe:task-run` 为蓝本，差异仅限：
+`/agye:task-run` follows `cxe:task-run` with the following differences.
 
-- 调用 `agye` 并转发用户明确给出的 `-m/-e/--sandbox/--timeout`。代码改动使用 `--sandbox ws`，将 brief 验收所需的
-  额外命令前缀用 `--allow-cmd` 逐个传入。只读调研和审查使用 `--sandbox ro`。
-- 启动检查读 `agye: out-dir: `；完成检查四项不变，且 `turn.completed` 事件必须带 `engine:"agy"` 与本次 `run`。
-  即使退出 0 且有有效的 `turn.completed`，也要检查 `stderr.log`。如有 `auto-denied`，报告被拒绝的工具或命令以及部分工作
-  可能未执行，并由用户决定是否在 `--sandbox ws` 下追加 `--allow-cmd` 后重跑。
-- 预检失败（69）、额度耗尽、登录失败：暂停并报告，不切换模型或账号。
-- brief 模板要求写明相关规则，agy 会读取 `GEMINI.md` 和 `AGENTS.md`。OS 沙箱会挡 `~/.ssh`、`.env`、`~/.git-credentials`
-  且默认无网络，brief 只写凭证引用。agy 不得执行 `git add`、`git commit`、`git push`，本任务优先于全局提交指令，改动留在
-  工作区由 Claude 验收。
-- 完成后调用 `cxe:task-accept`（跨插件复用）；在 skill 文本里写明：`NEEDS_FIX` 的修复由 Codex 经 `cxe` 做。
-- 活跃运行台账与 cxe 共用，合计最多 4 个；同一仓库有未结束的写入时不得再启动（cxe 或 agye 均算）。
-- 不得自动 `push`，不得安装/更新插件；这些仍需用户逐次放行。
+- Call `agye` and forward `-m/-e/--sandbox/--timeout` values the user explicitly supplies. Use `--sandbox ws` for
+  code changes and pass each additional command prefix required for the brief's acceptance checks with its own
+  `--allow-cmd`. Use `--sandbox ro` for read-only research and reviews.
+- At startup, read `agye: out-dir: `. Keep the four completion checks and require the `turn.completed` event
+  to include `engine:"agy"` and the current `run`. Also check `stderr.log` even if the exit code is 0 and
+  `turn.completed` is valid. If it contains `auto-denied`, report which tool or command was denied and that
+  part of the work may not have run. Let the user decide whether to rerun with another `--allow-cmd` in `--sandbox ws`.
+- On precheck failure (69), quota exhaustion, or sign-in failure, pause and report the problem without switching
+  models or accounts.
+- The brief template must spell out the applicable rules, since agy reads `GEMINI.md` and `AGENTS.md`.
+  The OS sandbox blocks `~/.ssh`, `.env`, and `~/.git-credentials` and disables network access by default.
+  Include credential references only. agy must never run `git add`, `git commit`, or `git push`. The task
+  takes precedence over global commit instructions. Leave changes in the working tree for Claude to accept.
+- Call `cxe:task-accept` on completion (reuse the skill across plugins). State in the skill text that Codex
+  handles `NEEDS_FIX` repairs through `cxe`.
+- Share the active-run ledger with cxe, with at most four active runs in total. If a write is still in progress
+  in the same repository, start no further runs with either cxe or agye.
+- Require separate user authorization each time before pushing or installing or updating a plugin.
 
-`/agye:agye` 命令：对应 `/cxe:cxe`，单次后台运行后由 Claude 审 diff；不改代码、不提交。
+The `/agye:agye` command corresponds to `/cxe:cxe`. Claude reviews the diff after one background run,
+without editing code or committing.
 
-## 11. 测试要求（第 3 步验收依据）
+## 11. Test requirements (acceptance criteria for step 3)
 
-测试全程使用假的 `agy`，**不得调用真 `agy`，不得读写真实的 `~/.gemini`、`~/.claude`、`~/.config`**。沿用 cxe 的做法：
-`HOME` 指向临时目录；PATH 只含假 `agy` 与系统工具；macOS 下用 `sandbox-exec` 禁止写临时目录之外；
-运行前后对真实 HOME 做 lstat 快照比对。
+Use a fake `agy` throughout testing. **Never call the real `agy` or read from or write to the real `~/.gemini`,
+`~/.claude`, or `~/.config`.** Follow the cxe approach. Point `HOME` to a temporary directory and keep only the fake
+`agy` and system tools on PATH. On macOS, use `sandbox-exec` to block writes outside the temporary directory.
+Compare lstat snapshots of the real HOME taken before and after the run.
 
-假 `agy`（`tests/fake-agy`）至少支持这些模式（环境变量切换）：
+The fake `agy` (`tests/fake-agy`) must support at least these modes, selected through environment variables.
 
-| 模式 | 行为 |
+| Mode | Behavior |
 |---|---|
-| 默认 | 打印成功信封，退出 0；记录 argv（NUL 分隔）、cwd、stdin 到 `$HOME/fake/` |
-| `models` 子命令 | 默认退出 0；`FAKE_MODELS=unauth` 退出 1 并输出登录提示；`FAKE_MODELS=hang` 一直挂起 |
-| 失败信封 | `status:"ERROR"` 或带 `error`、空 `response`、非法 JSON、空输出，均退出 0 |
-| 非 0 退出 | 1、2、70、139 |
-| 挂起/信号 | 与 cxe 的 `fake-codex` 对应：`grandchild`、`stubborn`、`exit-cleanly`、`count-term`、`release` |
+| Default | Print a success envelope and exit with code 0. Record argv (NUL-delimited), cwd, and stdin under `$HOME/fake/`. |
+| `models` subcommand | Exit with code 0 by default. With `FAKE_MODELS=unauth`, print the sign-in prompt and exit with code 1. With `FAKE_MODELS=hang`, hang indefinitely. |
+| Failure envelope | `status:"ERROR"` or an `error`, an empty `response`, invalid JSON, or empty output. All exit with code 0. |
+| Nonzero exit | 1, 2, 70, 139 |
+| Hang / signal | Match cxe's `fake-codex` modes `grandchild`, `stubborn`, `exit-cleanly`, `count-term`, and `release`. |
 
-必须覆盖的行为（与 cxe 的 `suite.sh` 一一对应，除去 Codex 专属的原生参数分类逻辑）：
+Required coverage corresponds case by case to cxe's `suite.sh`, excluding Codex-specific native argument classification.
 
-- 用法错误全部退出 64 且不启动 agy：空提示词、缺值、未知选项、native 护栏（含单横线长名、短选项合并、`--no-` 前缀、大小写变体）、非正 `--timeout`、以 `-` 开头的 model/effort 值、提示词含 NUL 或超 128 KiB、
-  `-C` 非目录、文件与参数词同时给出、Claude 模型护栏。
-- argv 构造：提示词字节原样（含换行、`-` 开头、非 UTF-8）；`cmd.txt` 与假 agy 记录的 argv 一致（占位符除外）；
-  native 参数顺序与边界保持；`--dry-run` 不建产物。
-- 权限：精确校验两档 `--mode` 和 `--settings` 的内容与顺序，覆盖 `-C` 为符号链接的真实路径、追加前缀的校验和去重，
-  以及追加前缀后 native 参数护栏仍生效。
-- 产物：7 个文件齐全且权限 0600、目录 0700；已有产物名/符号链接/非空开放权限目录被拒；`exit.code` 完整。
-- 预检：未登录/挂起/agy 缺失 → 69/69/127 且**未**执行 `agy -p`（假 agy 的调用记录里没有 `-p=`）。
-- 判定：失败信封（含自动拒绝时的 `SUCCESS` 和空响应）退出 70 并写 `turn.failed`，成功信封退出 0 并写
-  `turn.completed` 和非空 `last.txt`。允许用 `AGYE_OK_STATUS` 覆盖默认成功状态。agy 的 1、2、3 原样透传，139 映射到 70。
-- 信号：HUP/INT/QUIT/TERM → 129/130/131/143（预检阶段同样）；顽固子进程与孙进程 2 秒后被一起杀掉记 137（预检阶段同样）；连续 TERM；
-  100 次重复 TERM 下 `exit.code` 始终完整；取消 stdin 读取阶段；看门狗超时 124。
-- 默认值优先级（CLI > 环境 > 文件）、`AGYE_*` 未知键警告。
-- `tests/plugin.pl`：校验 `.claude-plugin` 下仅有 `plugin.json` 与 `marketplace.json`，名称合法，无 `version`，
-  无个人姓名/邮箱/本机路径。
+- For all usage errors, exit with code 64 without starting agy. Cover empty prompts, missing values, unknown options,
+  native argument guards (including single-dash long names, combined short options, the `--no-` prefix, and case variants),
+  nonpositive `--timeout`, model or effort values beginning with `-`, prompts containing NUL or exceeding 128 KiB,
+  `-C` pointing to a non-directory, a prompt file supplied with task words, and the Claude model guard.
+- For argv construction, preserve prompt bytes, including newlines, a leading `-`, and non-UTF-8 input. Match the
+  argv recorded by fake agy in `cmd.txt` except for the prompt placeholder. Preserve the order and boundaries of
+  native arguments. Create no artifacts for `--dry-run`.
+- For permissions, check the exact `--mode` and `--settings` contents and order in both modes. Cover resolving
+  a symlink passed to `-C` to its real path, validating and deduplicating additional prefixes, and keeping the
+  native argument guard active after appending prefixes.
+- For artifacts, check that all seven files exist with mode 0600, that the directory has mode 0700, and that
+  `exit.code` is complete. Reject existing reserved artifact names, symlinks, and nonempty directories with
+  open permissions.
+- For the precheck, signed-out, hung, and missing agy cases exit with codes 69, 69, and 127 respectively.
+  In all three cases, **never** execute `agy -p`. The fake agy invocation record must contain no `-p=`.
+- For evaluation, exit with code 70 and write `turn.failed` for failed envelopes, including `SUCCESS` with an empty
+  response after an automatic denial. For success envelopes, exit with code 0 and write `turn.completed` and a
+  nonempty `last.txt`. Allow `AGYE_OK_STATUS` to override the default success statuses. Pass through agy codes
+  1, 2, and 3 unchanged and map 139 to 70.
+- For signals, map HUP/INT/QUIT/TERM to 129/130/131/143, including during precheck. Kill stubborn children and
+  grandchildren together after two seconds and record 137, including during precheck. Cover consecutive TERM signals,
+  a complete `exit.code` across 100 repeated TERM tests, cancellation while reading stdin, and watchdog exit code 124.
+- Check default precedence (CLI > environment > file) and warnings for unknown `AGYE_*` keys.
+- In `tests/plugin.pl`, verify that `.claude-plugin` contains only `plugin.json` and `marketplace.json`, that
+  names are valid and `version` is omitted, and that there are no personal names, email addresses, or local paths.
 
-## 12. 第 6 步（登录后）实测记录
+## 12. Step 6 probe results (after sign-in)
 
-以下记录来自免费账号的 `agy` 1.5.25 真机测试。
+These results come from live probes with a free account on `agy` 1.5.25.
 
-| 编号 | 实测结论或待确认事项 | 影响 |
+| ID | Probe results or questions to confirm | Impact |
 |---|---|---|
-| U1 | **已实测 2026-12-08**。无头工具自动拒绝时，退出 0 的信封可含 `status:"SUCCESS"` 和空 `response`。超时信封为 `status:"ERROR"`、`finished_reason:"print_timeout"`，其余状态取值待确认。 | §8 成功集合 |
-| U2 | **已实测 2026-12-08**。`ws` 用 `accept-edits` 和指定的 allow 规则修好了代码，测试输出 `ok`。`ro` 用 `plan` 完成复审时工作区保持原样，动作类任务只产出计划。OS 沙箱内无网络，`.git/index.lock` 不可写，`~/.ssh` 不可读。 | §4 档位表 |
-| U3 | **已实测 2026-12-08**。allow `command(cat)` 未放行复合命令 `cat f; touch x`、重定向 `cat f > g` 或命令替换 `cat $(touch x; echo f)`，三者均被自动拒绝（`auto-denied`），没有创建文件。`command(git push)` 拦截直接调用，`command(git push*)` 无效。allow `command(git push origin)` 与 deny `command(git push)` 同时存在时，deny 优先，push 被拒绝，远程没有任何 refs。经 shell 包装的调用可绕过直接命令的 deny。 | §4 权限规则 |
-| U4 | **已实测 2026-12-08**。向 `agye` 发送 TERM 后运行以 143 退出，并记录带 `reason:"signal"` 的 `turn.failed` 事件。没有遗留 `agy` 或 guardian 进程。KILL 的后续影响，以及被终止的 `agy -p` 运行的会话状态和产物仍待确认。 | §6 |
-| U5 | **已实测 2026-12-08**。以 `-p=<提示词>` 传入多行提示词可正常运行。以 `-` 开头的提示词、很大的提示词和从 stdin 输入仍待确认。 | §2 |
-| U6 | **已实测 2026-12-08**。登录后 `agy models` 退出 0 并列出 4 个模型。模型 ID 未记录。 | §7、§9 |
-| U7 | **已实测 2026-12-08**。`--print-timeout` 到期时 agy 退出 3，信封含 `status:"ERROR"`、`finished_reason:"print_timeout"`。agye 原样透传退出码。 | §8 退出码表 |
-| U8 | **已实测 2026-12-08**。agy 无头模式加载工作区的 `AGENTS.md` 和用户全局 `~/.gemini/GEMINI.md`。brief 须明确禁止提交，以免全局的提交指令触发反复尝试。 | brief 模板 |
-| U9 | 待确认 `--output-format stream-json` 的事件形状和能否提供实时进度。 | 后续增强，目前 `json` 模式到结束才有输出 |
-| U10 | **已实测 2026-12-08**。`--mode` 的合法值为 `accept-edits`、`auto`、`plan`，免费账号使用 `auto` 会打印警告并回退。单横线长名、`--no-*`、短选项合并、别名、重复选项和环境变量或项目 settings 的覆盖行为仍待确认。 | §2.3 护栏 |
-| U11 | 待确认 `--add-dir` 是否扩大 `ws` 的可写范围，`--agent` 是否自带权限配置，以及 `--log-file` 能否写任意路径。 | §2.3 放行清单 |
-| U12 | **已实测 2026-12-08**。仅测试 `agy models`，TERM 使其以 0 退出，KILL 使其以 137 退出。`agy -p` 运行被外部信号终止时的退出码仍待确认。 | §8 退出码表、§5 reason 枚举 |
+| U1 | **probed 2026-12-08**. When a headless tool call is automatically denied, agy can exit with code 0 and return an envelope with `status:"SUCCESS"` and an empty `response`. The timeout envelope has `status:"ERROR"` and `finished_reason:"print_timeout"`. Other status values remain unconfirmed. | §8 success set |
+| U2 | **probed 2026-12-08**. `ws` repaired code with `accept-edits` and the specified allow rules, and the test output was `ok`. `ro` completed a follow-up review in `plan` mode with the workspace unchanged, and only produced a plan for tasks that called for action. The OS sandbox blocked network access, writes to `.git/index.lock`, and reads from `~/.ssh`. | §4 mode table |
+| U3 | **probed 2026-12-08**. The `command(cat)` allow rule did not permit the compound command `cat f; touch x`, the redirection `cat f > g`, or the command substitution `cat $(touch x; echo f)`. All three were denied automatically (`auto-denied`) and created no files. `command(git push)` blocked direct calls, and `command(git push*)` had no effect. With `command(git push origin)` allowed and `command(git push)` denied, the deny rule took precedence. The push was denied and the remote had no refs. A call wrapped in a shell can bypass the direct-command deny rule. | §4 permission rules |
+| U4 | **probed 2026-12-08**. When sent TERM, `agye` exited with code 143 and recorded a `turn.failed` event with `reason:"signal"`. No `agy` or guardian processes remained. The effects of KILL and the session state and artifacts of a terminated `agy -p` run remain unconfirmed. | §6 |
+| U5 | **probed 2026-12-08**. Multiline prompts worked when passed as `-p=<prompt>`. Prompts beginning with `-`, very large prompts, and stdin input remain unconfirmed. | §2 |
+| U6 | **probed 2026-12-08**. After sign-in, `agy models` exited with code 0 and listed four models. The probe did not record their IDs. | §7, §9 |
+| U7 | **probed 2026-12-08**. When `--print-timeout` expired, agy exited with code 3 and returned an envelope with `status:"ERROR"` and `finished_reason:"print_timeout"`. agye passed through the exit code unchanged. | §8 exit code table |
+| U8 | **probed 2026-12-08**. Headless agy loads the workspace `AGENTS.md` and the user's global `~/.gemini/GEMINI.md`. The brief must explicitly prohibit commits to avoid repeated attempts triggered by global commit instructions. | Brief template |
+| U9 | Confirm the event shape of `--output-format stream-json` and whether it can provide live progress. | Future enhancement. The current `json` mode only produces output at the end. |
+| U10 | **probed 2026-12-08**. Valid `--mode` values are `accept-edits`, `auto`, and `plan`. On a free account, `auto` prints a warning and falls back. Single-dash long names, `--no-*`, combined short options, aliases, repeated options, and overrides from environment variables or project settings remain unconfirmed. | §2.3 native argument guard |
+| U11 | Confirm whether `--add-dir` widens the areas that `ws` can write to, whether `--agent` comes with its own permission configuration, and whether `--log-file` can write to arbitrary paths. | §2.3 allowed arguments |
+| U12 | **probed 2026-12-08**. The probe covered only `agy models`. It exited with code 0 on TERM and 137 on KILL. The exit code for an `agy -p` run terminated by an external signal remains unconfirmed. | §8 exit code table, §5 reason values |
 
-## 13. 非目标与已知局限
+## 13. Non-goals and known limitations
 
-- 不做并行多实例调度、不做 worktree 管理（由 skill/用户层面负责）。
-- 不自动切换模型或账号；额度耗尽/登录失败只暂停报告。
-- `result.json` 在运行结束前为空，后台运行期间看不到实时进度（待 U9 评估）。
-- 提示词在 `ps` 里可见（`agy -p` 的限制）；靠「brief 不含密钥」规则兜底，没有程序强制。
-- agy 被外部信号杀死与封装被取消共用 `128+N`（U12）。升级 KILL 只发给进程组，若 agy 自行脱离进程组则等待可能不返回
-  （未验证）。产物建好后的提示词错误记成 `reason:"status"`，§5 的 reason 枚举没有对应值。`eval` 块依赖末尾裸哈希作返回值。
-- U1 确认了 `SUCCESS` 和超时的 `ERROR`。封装沿用 §8 的默认成功集合，并依据全部成功条件判定结果。
+- Parallel scheduling of multiple instances and worktree management are handled by the skill or user.
+- The plugin never switches models or accounts automatically. On quota exhaustion or sign-in failure, it pauses
+  and reports the problem.
+- `result.json` stays empty until the run ends, so background runs show no live progress (pending U9).
+- The `agy -p` prompt is visible in `ps`. The brief must contain no secrets, and the program does not enforce that rule.
+- Both an external signal killing agy and cancellation of the wrapper use `128+N` (U12). KILL escalation targets only
+  the process group, so the wait may hang if agy leaves that group (unverified). Prompt errors after artifact
+  creation are recorded as `reason:"status"`. §5 lists no specific reason value for them. The `eval`
+  block relies on the final bare hash as its return value.
+- U1 confirmed `SUCCESS` and the timeout's `ERROR`. The wrapper uses the default success set in §8 and evaluates
+  the result against all the success conditions.
