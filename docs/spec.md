@@ -48,7 +48,7 @@ agye [options] [--task-file FILE | task words...] [-- native args...]
   -m, --model MODEL       传给 agy --model
   -e, --effort EFFORT     传给 agy --effort（low|medium|high|xhigh|max，由 agy 自己校验）
       --sandbox MODE      ws | ro        （默认 ro；没有 yolo）
-      --allow-cmd PREFIX  追加命令前缀到 allow 白名单，可重复指定，仅支持命令行
+      --allow-cmd PREFIX  追加命令前缀到 allow 白名单，可重复指定，仅支持命令行，需 --sandbox ws
   -C, --cd DIR            在 DIR 中运行 agy（agy 没有 -C，由封装 chdir）
       --task-file FILE    从文件读提示词（否则取参数词，或 stdin）
       --out-dir DIR       产物目录
@@ -125,16 +125,22 @@ agy -p=<提示词> --output-format json --print-timeout <DUR>
 
 - 两个档位的 allow 都从内置只读命令开始，顺序为 `ls`、`cat`、`head`、`tail`、`wc`、`grep`、`rg`、`pwd`、
   `git status`、`git diff`、`git log`、`git show`。每项采用 `command(<命令前缀>)` 语法，前缀可包含子命令。
-- `--allow-cmd PREFIX` 逐项追加 `command(PREFIX)`，也可写成 `--allow-cmd=PREFIX`。前缀须为有效 UTF-8，去掉首尾
-  空白后，重复值保留首次出现的顺序，已内置的前缀保持在原位。空值、含 `*`、`(`、`)`、换行或其他控制字符的值、以 `-`
-  开头的值均退出 64。
-  按空白分词后，首词为 `sh`、`bash`、`zsh`、`dash`、`ksh`、`fish`、`env`、`eval`、`exec`、`xargs`、`nohup`、`sudo`、
-  `ssh` 或 `scp` 也退出 64。
+- `--allow-cmd PREFIX` 需要 `--sandbox ws`，有效档位为 `ro`（含默认值）时退出 64。OS 沙箱允许写入工作区，额外的
+  命令授权会削弱 `ro` 的只读约束。重复指定可逐项追加 `command(PREFIX)`，也可写成 `--allow-cmd=PREFIX`。前缀须为
+  有效 UTF-8，去掉首尾空白后，重复值保留首次出现的顺序，已内置的前缀保持在原位。空值、含 `*`、`(`、`)`、换行或
+  其他控制字符的值、以 `-` 开头的值均退出 64。
+  按空白分词后，取首词的 basename 并忽略大小写，若为 `sh`、`bash`、`zsh`、`dash`、`ksh`、`fish`、`env`、`eval`、
+  `exec`、`xargs`、`nohup`、`sudo`、`ssh` 或 `scp`，则退出 64。开头两个词为 `git push` 时也退出 64，对应的 deny 规则优先。
   该选项只在封装层的命令行生效，使用时放在提示词和 native 分隔符 `--` 之前。
 - `ws` 的 allow 最后一项是 `write_file(<工作区真实路径>)`，覆盖该目录下的文件。路径是 `-C` 目录（缺省为当前目录）
-  经过 `abs_path` 解析后的结果。无法解析、路径为 `/`、含 `*` 或并非有效 UTF-8 时退出 64。
+  经过 `abs_path` 解析后的结果。无法解析、路径为 `/`、含 `(`、`)`、`*` 或任何控制字符，或并非有效 UTF-8 时退出 64。
+  工作区等于 `$HOME` 或 passwd 记录中的家目录，或为任一的祖先目录时，`ws` 也退出 64。比较时两个家目录分别用
+  `abs_path` 解析，无法解析时使用原值。家目录的子目录仍可用。`ro` 不生成 `write_file` 规则，不受这些规则路径限制。
+- 实测使用前缀 allow 规则 `command(cat)` 时，复合命令 `cat f; touch x`、重定向 `cat f > g` 和命令替换
+  `cat $(touch x; echo f)` 均被自动拒绝（`auto-denied`），没有创建文件。
 - 两个档位的 deny 均为 `command(git push)`、`command(ssh)`、`command(scp)`、`command(sudo)`。规则前缀不含通配符。
-  `command(git push)` 实测拦截直接调用，经过 shell 包装的命令能绕过这一条 deny。安全边界主要靠 allow 白名单和 OS 沙箱，
+  `command(git push)` 实测拦截直接调用。allow 为 `command(git push origin)`、deny 为 `command(git push)` 时，deny 优先，
+  push 被拒绝，远程没有任何 refs。经过 shell 包装的命令能绕过这一条 deny。安全边界主要靠 allow 白名单和 OS 沙箱，
   deny 提供额外防护。OS 沙箱实测无网络，并阻止写入 `.git/index.lock`、读取 `~/.ssh`。
 
 固定带 `--output-format json`：只有单个 JSON 信封（`conversation_id, status, response, error,
@@ -147,7 +153,7 @@ duration_seconds, num_turns, usage{...}, finished_reason`）**[已验证字段�
 - 无头模式无法弹出权限询问，缺少 allow 规则时会自动拒绝 `write_file` 或 `command`。`agy` 可能退出 0 并返回
   `status:"SUCCESS"`、空 `response`，同时在 stderr 记录 `auto-denied`。`agye` 遇到空响应按 §8 退出 70。
 - `write_file` 规则要求真实路径。macOS 上，实测 `/var/...` 的规则不生效，应该使用解析后的 `/private/var/...`。
-- 验收需要运行白名单以外的命令时，仅为所需的命令前缀逐个传入 `--allow-cmd`，例如
+- 验收需要运行白名单以外的命令时，在 `--sandbox ws` 下仅为所需的命令前缀逐个传入 `--allow-cmd`，例如
   `agye --sandbox ws --allow-cmd python3 --task-file brief.md`。允许 `python3` 等解释器即允许在 OS 沙箱能力范围内运行
   任意代码。agy 官方文档禁止 `command(*)`、`write_file(*)`、`write_file(/)` 这样的宽泛授权。
 
@@ -244,6 +250,8 @@ duration_seconds, num_turns, usage{...}, finished_reason`）**[已验证字段�
 - 调用 `agye` 并转发用户明确给出的 `-m/-e/--sandbox/--timeout`。代码改动使用 `--sandbox ws`，将 brief 验收所需的
   额外命令前缀用 `--allow-cmd` 逐个传入。只读调研和审查使用 `--sandbox ro`。
 - 启动检查读 `agye: out-dir: `；完成检查四项不变，且 `turn.completed` 事件必须带 `engine:"agy"` 与本次 `run`。
+  即使退出 0 且有有效的 `turn.completed`，也要检查 `stderr.log`。如有 `auto-denied`，报告被拒绝的工具或命令以及部分工作
+  可能未执行，并由用户决定是否在 `--sandbox ws` 下追加 `--allow-cmd` 后重跑。
 - 预检失败（69）、额度耗尽、登录失败：暂停并报告，不切换模型或账号。
 - brief 模板要求写明相关规则，agy 会读取 `GEMINI.md` 和 `AGENTS.md`。OS 沙箱会挡 `~/.ssh`、`.env`、`~/.git-credentials`
   且默认无网络，brief 只写凭证引用。agy 不得执行 `git add`、`git commit`、`git push`，本任务优先于全局提交指令，改动留在
@@ -296,16 +304,16 @@ duration_seconds, num_turns, usage{...}, finished_reason`）**[已验证字段�
 |---|---|---|
 | U1 | **已实测 2026-12-08**。无头工具自动拒绝时，退出 0 的信封可含 `status:"SUCCESS"` 和空 `response`。超时信封为 `status:"ERROR"`、`finished_reason:"print_timeout"`，其余状态取值待确认。 | §8 成功集合 |
 | U2 | **已实测 2026-12-08**。`ws` 用 `accept-edits` 和指定的 allow 规则修好了代码，测试输出 `ok`。`ro` 用 `plan` 完成复审时工作区保持原样，动作类任务只产出计划。OS 沙箱内无网络，`.git/index.lock` 不可写，`~/.ssh` 不可读。 | §4 档位表 |
-| U3 | **已实测 2026-12-08**。`command(git push)` 拦截直接调用，`command(git push*)` 无效。经 shell 包装的调用可绕过直接命令的 deny。 | §4 deny 清单 |
-| U4 | **待确认**。「已实测 2026-12-08」记录未覆盖 TERM/KILL 后的产物、会话状态和遗留子进程。 | §6 |
-| U5 | **已实测 2026-12-08**。`-p` 可用于无头运行。`-p=` 对多行、`-` 开头和较大提示词的处理，以及 agy 是否支持从 stdin 接收提示词仍待确认。 | §2 |
-| U6 | **待确认**。「已实测 2026-12-08」记录未提供 `agy models` 登录后的退出码、输出或 Gemini 4 模型 ID。 | §7、§9 |
+| U3 | **已实测 2026-12-08**。allow `command(cat)` 未放行复合命令 `cat f; touch x`、重定向 `cat f > g` 或命令替换 `cat $(touch x; echo f)`，三者均被自动拒绝（`auto-denied`），没有创建文件。`command(git push)` 拦截直接调用，`command(git push*)` 无效。allow `command(git push origin)` 与 deny `command(git push)` 同时存在时，deny 优先，push 被拒绝，远程没有任何 refs。经 shell 包装的调用可绕过直接命令的 deny。 | §4 权限规则 |
+| U4 | **已实测 2026-12-08**。向 `agye` 发送 TERM 后运行以 143 退出，并记录带 `reason:"signal"` 的 `turn.failed` 事件。没有遗留 `agy` 或 guardian 进程。KILL 的后续影响，以及被终止的 `agy -p` 运行的会话状态和产物仍待确认。 | §6 |
+| U5 | **已实测 2026-12-08**。以 `-p=<提示词>` 传入多行提示词可正常运行。以 `-` 开头的提示词、很大的提示词和从 stdin 输入仍待确认。 | §2 |
+| U6 | **已实测 2026-12-08**。登录后 `agy models` 退出 0 并列出 4 个模型。模型 ID 未记录。 | §7、§9 |
 | U7 | **已实测 2026-12-08**。`--print-timeout` 到期时 agy 退出 3，信封含 `status:"ERROR"`、`finished_reason:"print_timeout"`。agye 原样透传退出码。 | §8 退出码表 |
 | U8 | **已实测 2026-12-08**。agy 无头模式加载工作区的 `AGENTS.md` 和用户全局 `~/.gemini/GEMINI.md`。brief 须明确禁止提交，以免全局的提交指令触发反复尝试。 | brief 模板 |
 | U9 | 待确认 `--output-format stream-json` 的事件形状和能否提供实时进度。 | 后续增强，目前 `json` 模式到结束才有输出 |
 | U10 | **已实测 2026-12-08**。`--mode` 的合法值为 `accept-edits`、`auto`、`plan`，免费账号使用 `auto` 会打印警告并回退。单横线长名、`--no-*`、短选项合并、别名、重复选项和环境变量或项目 settings 的覆盖行为仍待确认。 | §2.3 护栏 |
 | U11 | 待确认 `--add-dir` 是否扩大 `ws` 的可写范围，`--agent` 是否自带权限配置，以及 `--log-file` 能否写任意路径。 | §2.3 放行清单 |
-| U12 | **待确认**。「已实测 2026-12-08」记录未覆盖 agy 进程被外部信号终止后的退出表现。 | §8 退出码表、§5 reason 枚举 |
+| U12 | **已实测 2026-12-08**。仅测试 `agy models`，TERM 使其以 0 退出，KILL 使其以 137 退出。`agy -p` 运行被外部信号终止时的退出码仍待确认。 | §8 退出码表、§5 reason 枚举 |
 
 ## 13. 非目标与已知局限
 

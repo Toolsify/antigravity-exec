@@ -15,7 +15,7 @@ bin/agye --sandbox ws --allow-cmd python3 --task-file brief.md
 
 默认使用 `ro` 和 `45m`。2026-12-08 使用 `agy` 1.5.25 免费账号实测，`ws` 用 `accept-edits` 和 allow 白名单可以修改工作区、运行已授权的测试。`ro` 实测可完成审查，收到改动任务时只产出计划。它的只读性依赖 `plan` 模式和 OS 沙箱，没有硬性写入 deny。
 
-两个档位都内置只读命令白名单。验收需要额外命令时，在命令行用 `--allow-cmd` 逐个添加所需前缀。授权 `python3` 等解释器意味着可以在 OS 沙箱范围内执行任意代码。
+两个档位都内置只读命令白名单。`--allow-cmd` 需要 `--sandbox ws`，可在命令行逐个添加验收所需的命令前缀。授权 `python3` 等解释器意味着可以在 OS 沙箱范围内执行任意代码。
 
 可参考 `defaults.env.example` 配置 `~/.config/agye/defaults.env`，优先级为命令行、环境变量、配置文件。超时使用 Go duration 写法。
 
@@ -26,7 +26,7 @@ bin/agye --sandbox ws --allow-cmd python3 --task-file brief.md
 
 ## 产物
 
-每次运行在标准错误输出产物目录，默认位于 `~/.cache/agye/runs/`，也可用 `--out-dir` 指定。目录包含 `task.md`、`cmd.txt`、`result.json`、`events.jsonl`、`last.txt`、`stderr.log` 和 `exit.code`。同时检查 `exit.code` 为 `0` 且本次运行的末尾事件为 `turn.completed`，即可确认封装判定成功。
+每次运行在标准错误输出产物目录，默认位于 `~/.cache/agye/runs/`，也可用 `--out-dir` 指定。目录包含 `task.md`、`cmd.txt`、`result.json`、`events.jsonl`、`last.txt`、`stderr.log` 和 `exit.code`。同时检查 `exit.code` 为 `0` 且本次运行的末尾事件为 `turn.completed`，即可确认封装判定成功。此时仍需检查 `stderr.log`，其中的 `auto-denied` 表示有工具或命令被拒绝，部分工作可能未执行。
 
 ## 链接与测试
 
