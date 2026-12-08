@@ -111,14 +111,21 @@ pass 'explicit model, effort, workspace sandbox, duration and native arguments r
 policy_dir="$HOME/work/policy target 目录"
 mkdir "$policy_dir"
 ln -s "$policy_dir" 'policy link'
-extra_commands=$(printf '%s\n' python3 'git grep' 'npm 测试')
 for tier in ws ro; do
     case "$tier" in
-        ws) mode=accept-edits ;;
-        ro) mode=plan ;;
+        ws)
+            mode=accept-edits
+            set -- --allow-cmd '  python3  ' --allow-cmd='git grep' --allow-cmd python3 --allow-cmd cat \
+                --allow-cmd 'npm 测试' --allow-cmd 'python3 -m pytest' --allow-cmd 'git blame'
+            extra_commands=$(printf '%s\n' python3 'git grep' 'npm 测试' 'python3 -m pytest' 'git blame')
+            ;;
+        ro)
+            mode=plan
+            set --
+            extra_commands=''
+            ;;
     esac
-    set -- --sandbox "$tier" -C 'policy link' --allow-cmd '  python3  ' \
-        --allow-cmd='git grep' --allow-cmd python3 --allow-cmd cat --allow-cmd 'npm 测试' task
+    set -- --sandbox "$tier" -C 'policy link' "$@" task
     new_run
     run "$@"
     args_with_policy_are "$policy_dir" "$extra_commands" task 45m "$mode" '' ''
@@ -131,7 +138,7 @@ for tier in ws ro; do
     status_is 0 run --dry-run "$@"
     cmp "$expected" "$stdout" && test ! -s "$stderr" || fail "$tier dry-run changed the expected policy or argv"
     test ! -e "$out" && test "$(call_count)" -eq "$before" || fail 'dry-run created artifacts or invoked agy'
-    pass "$tier argv, cmd.txt and dry-run preserve the exact modes and rules with a symlinked cwd and deduplicated extras"
+    pass "$tier argv, cmd.txt and dry-run match the exact mode and rules with a symlinked cwd"
 done
 
 printf '%s\n\377\n\n' '-leading prompt $HOME `uname` quote: "' >'task input'
@@ -194,23 +201,93 @@ usage -C 'missing dir' task
 usage --dry-run --cd 'task input' task
 pass 'unknown, missing, invalid and conflicting options fail with exit 64 before agy starts'
 
-usage --allow-cmd= task
+usage --sandbox ws --allow-cmd= task
 for prefix in '' '   ' 'git*' 'git(' 'git)' "$(printf 'git\nstatus')" \
     "$(printf 'git\rstatus')" "$(printf 'git\tstatus')" "$(printf 'git\177')" \
     "$(printf 'git\302\205status')" "$(printf 'git\342\200\250status')" '-python3' '  --settings  '; do
-    usage --allow-cmd "$prefix" task
+    usage --sandbox ws --allow-cmd "$prefix" task
     grep -Fq -- '--allow-cmd' "$stderr" || fail 'invalid-prefix diagnostic omitted --allow-cmd'
 done
-for command in sh bash zsh dash ksh fish env eval exec xargs nohup sudo ssh scp; do
-    usage --allow-cmd "  $command arg  " task
-    grep -Fq -- '--allow-cmd' "$stderr" || fail "forbidden-prefix diagnostic omitted --allow-cmd for $command"
+for command in sh bash zsh dash ksh fish env eval exec xargs nohup sudo ssh scp /bin/sh ./bash /usr/bin/env SH; do
+    usage --sandbox ws --allow-cmd "  $command arg  " task
+    grep -Fq -- "--allow-cmd does not permit $command as the first word" "$stderr" ||
+        fail "forbidden-prefix diagnostic lacks the blocked first word $command"
 done
-pass 'allow-cmd rejects empty, wildcard, parenthesized, control-containing, dash-leading and forbidden command prefixes'
+pass 'allow-cmd rejects malformed prefixes and blocked first-word basenames regardless of case'
+
+for prefix in 'git push' 'git push origin' '  git   push origin main  '; do
+    usage --sandbox ws --allow-cmd "$prefix" task
+    grep -Fq -- '--allow-cmd does not permit git push prefixes because git push is denied' "$stderr" ||
+        fail 'git push prefix diagnostic does not explain the deny rule'
+done
+pass 'allow-cmd rejects git push and longer prefixes with the same first two words'
+
+allow_cmd_ro_usage() {
+    usage "$@"
+    grep -Fq -- '--allow-cmd requires --sandbox ws' "$stderr" || fail 'allow-cmd diagnostic lacks the sandbox requirement'
+}
+allow_cmd_ro_usage --allow-cmd cat task
+allow_cmd_ro_usage --sandbox ro --allow-cmd python3 task
+(AGYE_SANDBOX=ro allow_cmd_ro_usage --allow-cmd='git blame' task)
+pass 'allow-cmd requires ws with the default, explicit or environment-selected ro sandbox'
 
 mkdir 'star*dir'
 usage --sandbox ws -C / task
 usage --sandbox ws -C 'star*dir' task
 pass 'workspace write rules reject the filesystem root and wildcard paths'
+
+for unsafe_dir in 'paren)dir' 'paren(dir' "$(printf 'control\tdir')" "$(printf 'control\302\205dir')"; do
+    mkdir "$unsafe_dir"
+    usage --sandbox ws -C "$unsafe_dir" task
+    grep -Fq -- 'working directory for --sandbox ws must not contain parentheses or control characters' "$stderr" ||
+        fail 'workspace diagnostic lacks the path character restriction'
+    new_run
+    run --sandbox ro -C "$unsafe_dir" task
+    args_with_policy_are "$HOME/work/$unsafe_dir" '' task 45m plan '' ''
+    verify_run 0
+    printf '%s' "$HOME/work/$unsafe_dir" >"$expected"
+    cmp "$expected" "$fake/cwd" && cmp "$expected" "$fake/models.cwd" ||
+        fail 'ro agy phases did not use the directory with a rule-unsafe character'
+done
+ln -s 'paren)dir' 'unsafe policy link'
+usage --sandbox ws -C 'unsafe policy link' task
+grep -Fq -- 'working directory for --sandbox ws must not contain parentheses or control characters' "$stderr" ||
+    fail 'workspace diagnostic did not identify the unsafe symlink target'
+pass 'ws rejects resolved paths with parentheses or controls while ro uses them without a write rule'
+
+home_workspace_usage() {
+    usage --sandbox ws -C "$1" task
+    grep -Fq -- 'working directory for --sandbox ws must not be a home directory or its ancestor' "$stderr" ||
+        fail 'workspace diagnostic lacks the home directory restriction'
+}
+home_workspace_usage "$HOME"
+mkdir -p 'home parent/home/child' 'home parent/home-sibling'
+ln -s 'home parent/home' 'home alias'
+ln -s "$fake" 'home parent/home/fake'
+home_alias="$HOME/work/home alias"
+cat >'TestPasswdHome.pm' <<'MOCK'
+package TestPasswdHome;
+BEGIN {
+    *CORE::GLOBAL::getpwuid = sub { (('') x 7, $ENV{AGYE_TEST_PASSWD_HOME}) };
+}
+1;
+MOCK
+for directory in 'home parent/home' 'home parent'; do
+    (HOME="$home_alias" home_workspace_usage "$directory")
+    (PERL5LIB="$HOME/work" PERL5OPT=-MTestPasswdHome AGYE_TEST_PASSWD_HOME="$home_alias" \
+        home_workspace_usage "$directory")
+done
+if test -d 'HOME PARENT/HOME'; then
+    (HOME="$home_alias" home_workspace_usage 'HOME PARENT/HOME')
+fi
+(HOME="$HOME/work/home parent/missing/home" home_workspace_usage 'home parent')
+for directory in 'home parent/home/child' 'home parent/home-sibling'; do
+    new_run
+    (HOME="$home_alias" run --sandbox ws -C "$directory" task)
+    args_with_policy_are "$HOME/work/$directory" '' task 45m accept-edits '' ''
+    verify_run 0
+done
+pass 'ws applies the home restrictions to both home sources and accepts descendants and sibling paths'
 
 native_diagnostic() {
     grep -Fq -- "${1%%=*}" "$stderr" || fail "native diagnostic lacks option $1"
@@ -229,7 +306,7 @@ native_usage() {
     native_diagnostic "$@"
     usage --dry-run task -- --agent example -- "$1"
     native_diagnostic "$@"
-    usage --allow-cmd python3 task -- --agent example "$1"
+    usage --sandbox ws --allow-cmd python3 task -- --agent example "$1"
     native_diagnostic "$@"
 }
 for option in -p --print --prompt --prompt-interactive -i --output-format --input-format \

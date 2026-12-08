@@ -8,7 +8,7 @@ use B qw(svref_2object SVp_POK);
 use Cwd qw(abs_path);
 use Encode qw(decode encode FB_CROAK _utf8_off);
 use Fcntl qw(:DEFAULT :mode SEEK_SET SEEK_CUR);
-use File::Basename qw(basename);
+use File::Basename qw(basename dirname);
 use File::Path qw(make_path);
 use File::Spec;
 use JSON::PP ();
@@ -71,8 +71,11 @@ sub allow_cmd_prefix {
     $prefix =~ s/\A\s+|\s+\z//g;
     usage_error('expected a nonempty prefix for --allow-cmd') unless length $prefix;
     usage_error("value for --allow-cmd must not start with '-'") if $prefix =~ /\A-/;
-    my ($command) = split /\s+/, $prefix, 2;
-    usage_error("--allow-cmd does not permit $command as the first word") if $blocked_allow_cmd{$command};
+    my ($command, $subcommand) = split /\s+/, $prefix, 3;
+    usage_error("--allow-cmd does not permit $command as the first word")
+        if $blocked_allow_cmd{lc basename($command)};
+    usage_error('--allow-cmd does not permit git push prefixes because git push is denied')
+        if $command eq 'git' && ($subcommand // '') eq 'push';
     return $prefix;
 }
 
@@ -685,6 +688,7 @@ sub main {
     $opt->{timeout} //= '45m';
     $opt->{ok_status} //= $default_ok_status;
     my $mode = $sandbox_mode{$opt->{sandbox}} or usage_error('expected --sandbox ws or ro');
+    usage_error('--allow-cmd requires --sandbox ws') if $opt->{allow_cmd} && $opt->{sandbox} eq 'ro';
     my $seconds = duration_seconds($opt->{timeout});
     usage_error('expected a positive Go duration for --timeout (for example 45m, 30s, 1h30m, 500ms)')
         unless defined($seconds) && $seconds > 0;
@@ -706,6 +710,23 @@ sub main {
         usage_error('working directory for --sandbox ws must not be / or contain *')
             if $cwd eq '/' || index($cwd, '*') >= 0;
         my $path = decode_rule_text($cwd, 'working directory for --sandbox ws');
+        usage_error('working directory for --sandbox ws must not contain parentheses or control characters')
+            if $path =~ /[()\p{Cc}]/;
+        my @workspace_stat = stat $cwd;
+        for my $home_dir ($home, (getpwuid($<))[7]) {
+            next unless defined $home_dir && length $home_dir;
+            my $ancestor = abs_path($home_dir) // $home_dir;
+            while ($ancestor ne '/') {
+                # abs_path can preserve alternate spellings on case-insensitive filesystems.
+                my @ancestor_stat = stat $ancestor;
+                usage_error('working directory for --sandbox ws must not be a home directory or its ancestor')
+                    if $cwd eq $ancestor || (@workspace_stat && @ancestor_stat
+                        && $workspace_stat[0] == $ancestor_stat[0] && $workspace_stat[1] == $ancestor_stat[1]);
+                my $parent = dirname($ancestor);
+                last if $parent eq $ancestor;
+                $ancestor = $parent;
+            }
+        }
         push @allow_rules, "write_file($path)";
     }
     my $settings = $json->encode({ permissions => { allow => \@allow_rules, deny => \@deny_rules } });
@@ -791,7 +812,7 @@ Usage: agye [options] [--task-file FILE | task words...] [-- native args...]
   -m, --model MODEL       Pass --model to agy
   -e, --effort EFFORT     Pass --effort to agy
       --sandbox MODE      ws (accept-edits) | ro (plan, default)
-      --allow-cmd PREFIX  Add a command prefix to the headless allowlist (repeatable, CLI only)
+      --allow-cmd PREFIX  Add a command prefix to the headless allowlist (repeatable, CLI only, requires ws)
   -C, --cd DIR            Run agy in DIR
       --task-file FILE    Read prompt from FILE (otherwise words or stdin)
       --out-dir DIR       Write run artifacts in DIR

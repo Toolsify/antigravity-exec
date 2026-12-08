@@ -192,9 +192,15 @@ check_phrases($skill, $skill_text, 'agye --task-file', 'agye: out-dir: ', 'cxe:t
 die "$skill must describe exit 69\n" unless $skill_text =~ /\b69\b/;
 my ($options) = $skill_text =~ /^3\. \*\*Choose options\.\*\*(.*?)^4\. /ms;
 die "$skill must describe option selection\n" unless defined $options;
-check_phrases($skill, $options, 'For `ws`, pass one `--allow-cmd PREFIX`', "the brief's acceptance checks",
+check_phrases($skill, $options, '`--allow-cmd` requires `--sandbox ws`', 'For `ws`, pass one `--allow-cmd PREFIX`',
+    "the brief's acceptance checks",
     qw(`python3` `npm` `cargo`), 'Pass only the prefixes those checks require',
     'Do not pass shells', 'first word agye rejects');
+my ($completion) = $skill_text =~ /^5\. \*\*Wait for completion\.\*\*(.*?)^6\. /ms;
+die "$skill must describe completion checks\n" unless defined $completion;
+check_phrases($skill, $completion, 'Even on exit `0` with a valid `turn.completed`, read `stderr.log`',
+    'If it contains `auto-denied`', 'report the denied tool or command', 'part of the work may not have run',
+    'Let the user decide whether to rerun with an additional `--allow-cmd` using `--sandbox ws`');
 for my $rule (
     ['`3`', '--print-timeout', 'incomplete', 'Report the timeout and stop without retrying automatically'],
     ['`1`–`63` (other)', 'agy returned its own error code', 'stderr.log', 'result.json'],
