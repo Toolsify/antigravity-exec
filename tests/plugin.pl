@@ -109,7 +109,9 @@ sub check_private_text {
     }
 }
 
-for my $path (qw(install.sh defaults.env.example LICENSE README.md)) {
+my $readme = 'README.md';
+my $readme_zh_cn = 'README.zh-CN.md';
+for my $path (qw(install.sh defaults.env.example LICENSE), $readme, $readme_zh_cn) {
     check_private_text($path);
 }
 for my $path (qw(bin/agye install.sh)) {
@@ -221,21 +223,65 @@ print "ok - skill and command document their required launch, sandbox and handof
 
 check_phrases($skill, $completion, 'compare `git status --short`', 'file inventory for non-Git workspaces',
     'baseline recorded before launch', 'possible `ro` violation', 'do not auto-revert');
-my $readme = 'README.md';
 my $readme_text = read_file($readme);
+my $readme_zh_cn_text = read_file($readme_zh_cn);
 my @ro_phrases = ('read-only by policy plus detection', 'prefix allow rules check only the command prefix',
     '`--output` can write inside the workspace');
 check_phrases($command, $command_text, @ro_phrases);
 my @readme_ro_phrases = ('前缀 allow 规则只匹配命令前缀', 'Git 的 `--output` 仍可写入工作区',
     '`ro` 采用只读策略', '运行后与基线比较以检测工作区变化');
-check_phrases($readme, $readme_text, @readme_ro_phrases);
+check_phrases($readme, $readme_text, @ro_phrases);
+check_phrases($readme_zh_cn, $readme_zh_cn_text, @readme_ro_phrases);
 my @allow_cmd_phrases = ('first-word blocklist is partial', 'arbitrary execution inside the OS sandbox',
     'prefixes the user deliberately authorizes');
 check_phrases($skill, $options, @allow_cmd_phrases);
 my @readme_allow_cmd_phrases = ('首词阻止列表只覆盖部分命令', '在 `ws` 下，每项 `--allow-cmd` 都应视为允许',
     '在 OS 沙箱内任意执行命令', '仅使用用户审慎选择并明确授权的前缀');
-check_phrases($readme, $readme_text, @readme_allow_cmd_phrases);
-print "ok - skill, command and README document ro detection and command prefix risks\n";
+check_phrases($readme, $readme_text, @allow_cmd_phrases);
+check_phrases($readme_zh_cn, $readme_zh_cn_text, @readme_allow_cmd_phrases);
+print "ok - skill, command and both READMEs document ro detection and command prefix risks\n";
+
+for my $variant (
+    [$readme, $readme_text, '[简体中文](README.zh-CN.md)'],
+    [$readme_zh_cn, $readme_zh_cn_text, '[English](README.md)'],
+) {
+    my ($path, $text, $switch) = @$variant;
+    die "$path must place $switch on the first nonblank line after its title\n"
+        unless $text =~ /\A# [^\r\n]+\r?\n(?:[ \t]*\r?\n)*\Q$switch\E\r?$/m;
+    die "$path contains forbidden attribution or a hardcoded branch name\n"
+        if $text =~ /Co-Authored-By|Generated\s+with|\b(?:main|master)\s+branch\b/i;
+}
+print "ok - both READMEs link to each other directly below their titles\n";
+print "ok - both READMEs pass privacy, attribution and branch name checks\n";
+
+sub readme_structure {
+    my ($path, $text) = @_;
+    my $headings = 0;
+    my @languages;
+    my $closing_fence;
+    for my $line (split /\r?\n/, $text) {
+        if (defined $closing_fence) {
+            undef $closing_fence if $line =~ $closing_fence;
+        } elsif ($line =~ /^ {0,3}(`{3,}|~{3,})[ \t]*(\S*)/) {
+            my ($fence, $language) = ($1, $2);
+            my $marker = substr $fence, 0, 1;
+            $closing_fence = qr/^ {0,3}\Q$fence\E\Q$marker\E*[ \t]*$/;
+            push @languages, $language;
+        } elsif ($line =~ /^## /) {
+            ++$headings;
+        }
+    }
+    die "$path contains an unclosed code fence\n" if defined $closing_fence;
+    return ($headings, \@languages);
+}
+
+my ($headings, $languages) = readme_structure($readme, $readme_text);
+my ($headings_zh_cn, $languages_zh_cn) = readme_structure($readme_zh_cn, $readme_zh_cn_text);
+die "READMEs must have the same number of level-two headings\n" unless $headings == $headings_zh_cn;
+print "ok - both READMEs have the same number of level-two headings\n";
+die "READMEs must have the same sequence of fenced code-block languages\n"
+    unless @$languages == @$languages_zh_cn && join(' ', @$languages) eq join(' ', @$languages_zh_cn);
+print "ok - both READMEs have the same sequence of fenced code-block languages\n";
 
 check_private_text($_, 1) for ($skill, $command);
 print "ok - shipped plugin text passes privacy, attribution, checkout path and model name checks\n";
