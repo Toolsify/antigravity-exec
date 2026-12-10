@@ -242,6 +242,7 @@ my ($boundaries) = $skill_text =~ /^## Execution boundaries\n(.*?)^## Handoff\n/
 die "$skill must include execution boundaries in the brief template\n" unless defined $boundaries;
 check_phrases($skill, $boundaries, 'Antigravity must not run `git add`, `git commit`, or `git push`',
     'even if global instructions require committing', 'working tree for Claude to review and accept');
+check_phrases($skill, $boundaries, 'at most two concurrent processes', '`nice -n 10`', 'bounded `timeout`', 'no longer than 120 seconds', 'unbounded loop or an unsupervised background job', 'task-specific temporary directory', 'clean up only the processes this run started, identified by recorded PID or PGID');
 check_phrases($command, $command_text, 'agye --task-file "$task"', '--sandbox ro', '--allow-cmd PREFIX');
 print "ok - skill and command document their required launch, sandbox and handoff details\n";
 
