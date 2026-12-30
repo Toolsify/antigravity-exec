@@ -397,6 +397,18 @@ sub exec_agy {
     eval {
         setpgid(0, $guardian) or die "join guardian process group: $!\n";
         _exit(74) unless getppid() == $wrapper;
+        # Keep the agy models precheck at its inherited priority.
+        if ($command->[1] =~ /\A-p=/) {
+            eval {
+                local $! = 0; # -1 is also a valid niceness.
+                my $nice = getpriority(0, 0);
+                die "getpriority: $!\n" if !defined($nice) || ($nice == -1 && $!);
+                if ($nice < 10) {
+                    setpriority(0, 0, 10) or die "setpriority: $!\n";
+                }
+                1;
+            } or warn "agye: cannot lower agy priority: $@";
+        }
         @SIG{@cancel_signals} = ('DEFAULT') x @cancel_signals;
         $SIG{PIPE} = $inherited_sigpipe;
         sigprocmask(SIG_SETMASK, $previous) or die "restore signals: $!\n";

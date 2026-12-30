@@ -238,11 +238,18 @@ for my $rule (
     die "$skill must have an exit $code table row\n" unless defined $meaning;
     check_phrases($skill, $meaning, @phrases);
 }
-my ($boundaries) = $skill_text =~ /^## Execution boundaries\n(.*?)^## Handoff\n/ms;
+my ($template) = $skill_text =~ /^```markdown\n(.*?)^```$/ms;
+die "$skill must include the brief template\n" unless defined $template;
+die "$skill brief template must not use nice -n\n" if $template =~ /\bnice\s+-n/;
+my ($boundaries) = $template =~ /^## Execution boundaries\n(.*?)^## Handoff\n/ms;
 die "$skill must include execution boundaries in the brief template\n" unless defined $boundaries;
 check_phrases($skill, $boundaries, 'Antigravity must not run `git add`, `git commit`, or `git push`',
     'even if global instructions require committing', 'working tree for Claude to review and accept');
-check_phrases($skill, $boundaries, 'at most two concurrent processes', '`nice -n 10`', 'bounded `timeout`', 'no longer than 120 seconds', 'unbounded loop or an unsupervised background job', 'task-specific temporary directory', 'clean up only the processes this run started, identified by recorded PID or PGID');
+check_phrases($skill, $boundaries,
+    '- For CPU-heavy work such as fuzzing, stress, benchmark, or mutation loops, run at most two concurrent processes, '
+    . 'start each with a bounded `timeout` (no longer than 120 seconds per run), never leave an unbounded loop or an '
+    . 'unsupervised background job, write outputs to a task-specific temporary directory, and when finished, '
+    . 'check for and clean up only the processes this run started, identified by recorded PID or PGID.');
 check_phrases($command, $command_text, 'agye --task-file "$task"', '--sandbox ro', '--allow-cmd PREFIX');
 print "ok - skill and command document their required launch, sandbox and handoff details\n";
 

@@ -243,6 +243,11 @@ The fields are **[verified]** from two signed-out failure envelopes.
   Preserve an inherited `nohup`-style HUP ignore disposition. Always treat TERM as cancellation.
 - Keep cancellation signals blocked throughout cleanup to ensure a complete write of `exit.code`.
 - The guardian and wrapper use a pipe for the handshake. The wrapper starts agy only after the guardian is ready.
+- As in cxe, lower CPU priority only in the task child. Before redirecting stderr, raise its niceness to 10 if
+  it is below 10. The wrapper, guardian, and `agy models` precheck keep their priority. On failure, warn once
+  on the wrapper's stderr and start agy as usual. Commands inherit the task's niceness. In agy's `ws` sandbox
+  on macOS, `nice` cannot lower CPU priority (**[verified]**). The OS blocks `setpriority`, but the command
+  still runs at the inherited niceness.
 - An additional **watchdog** starts the cancellation sequence (TERM → 2s → KILL) and exits with code 124 if the run
   is still active after `--timeout` plus 60 seconds of wall time. `--print-timeout` does not cover sign-in
   (**[verified]** by a hang despite `--print-timeout 5s`).
@@ -341,7 +346,7 @@ The fake `agy` (`tests/fake-agy`) must support at least these modes, selected th
 
 | Mode | Behavior |
 |---|---|
-| Default | Print a success envelope and exit with code 0. Record argv (NUL-delimited), cwd, and stdin under `$HOME/fake/`. |
+| Default | Print a success envelope and exit with code 0. Record argv (NUL-delimited), cwd, stdin, and niceness for each phase under `$HOME/fake/`. |
 | `models` subcommand | Exit with code 0 by default. With `FAKE_MODELS=unauth`, print the sign-in prompt and exit with code 1. With `FAKE_MODELS=hang`, hang indefinitely. |
 | Failure envelope | `status:"ERROR"` or an `error`, an empty `response`, invalid JSON, or empty output. All exit with code 0. |
 | Nonzero exit | 1, 2, 70, 139 |
@@ -364,6 +369,9 @@ Required coverage corresponds case by case to cxe's `suite.sh`, excluding Codex-
   open permissions.
 - For the precheck, signed-out, hung, and missing agy cases exit with codes 69, 69, and 127 respectively.
   In all three cases, **never** execute `agy -p`. The fake agy invocation record must contain no `-p=`.
+- For CPU priority, check that the precheck keeps the inherited niceness and the task uses `max(10, inherited)`,
+  including when the inherited value exceeds 10. A failed `setpriority` must produce one warning on the wrapper's
+  stderr and leave `stderr.log`, argv, the other artifacts, and a nonzero agy exit code unchanged.
 - For evaluation, exit with code 70 and write `turn.failed` for failed envelopes, including `SUCCESS` with an empty
   response after an automatic denial. For success envelopes, exit with code 0 and write `turn.completed` and a
   nonempty `last.txt`. Allow `AGYE_OK_STATUS` to override the default success statuses. Pass through agy codes
@@ -374,6 +382,8 @@ Required coverage corresponds case by case to cxe's `suite.sh`, excluding Codex-
 - Check default precedence (CLI > environment > file) and warnings for unknown `AGYE_*` keys.
 - In `tests/plugin.pl`, verify that `.claude-plugin` contains only `plugin.json` and `marketplace.json`, that
   names are valid and `version` is omitted, and that there are no personal names, email addresses, or local paths.
+  Require the CPU-heavy work rule with at most two concurrent processes and a bounded `timeout` of at most
+  120 seconds per run. Reject `nice -n` anywhere in the brief template.
 
 ## 12. Step 6 probe results (after sign-in)
 

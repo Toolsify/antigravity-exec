@@ -31,6 +31,7 @@ close $calls or die "close calls: $!\n";
 my $prefix = $models ? 'models.' : '';
 save_bytes("$log/${prefix}argv", join("\0", @ARGV, ''));
 save_bytes("$log/${prefix}cwd", getcwd());
+save_bytes("$log/${prefix}nice", getpriority(0, 0));
 binmode STDIN;
 save_bytes("$log/${prefix}stdin", do { local $/; <STDIN> } // '');
 binmode STDOUT;

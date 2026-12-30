@@ -202,6 +202,10 @@ duration_seconds, num_turns, usage{...}, finished_reason`）**[已验证字段�
   KILL 升级记 137。继承来的 `nohup` 式 HUP 忽略要保留；TERM 永远视为取消。
 - 取消信号在整个收尾阶段保持屏蔽，保证 `exit.code` 不会写一半。
 - guardian 与 wrapper 之间用管道握手；wrapper 在 guardian 就绪前不启动 agy。
+- 与 cxe 一样，仅在任务子进程中降低 CPU 优先级。重定向 stderr 前，若继承的 niceness 低于 10，就将其调至 10。
+  wrapper、guardian 和 `agy models` 预检的优先级保持不变。调整失败时向 wrapper 的 stderr 输出一条警告，照常启动 agy。
+  agy 运行的命令继承任务进程的 niceness。在 macOS 上，agy 的 `ws` 沙箱内无法用 `nice` 降低 CPU 优先级（**[已验证]**）。
+  OS 阻止 `setpriority`，命令仍以继承的 niceness 运行。
 - 额外的**看门狗**：墙钟超过 `--timeout` + 60 秒仍未结束 → 按取消流程 TERM→2s→KILL，退出 124。
   原因：`--print-timeout` 管不到登录阶段 **[已验证：加了 `--print-timeout 5s` 仍然挂起]**。
 - 有未结束的写入时同一仓库不得并行，这条由 skill 层负责，不在 `agye` 内部实现。
@@ -285,7 +289,7 @@ duration_seconds, num_turns, usage{...}, finished_reason`）**[已验证字段�
 
 | 模式 | 行为 |
 |---|---|
-| 默认 | 打印成功信封，退出 0；记录 argv（NUL 分隔）、cwd、stdin 到 `$HOME/fake/` |
+| 默认 | 打印成功信封，退出 0；将各阶段的 argv（NUL 分隔）、cwd、stdin 和 niceness 记录到 `$HOME/fake/` |
 | `models` 子命令 | 默认退出 0；`FAKE_MODELS=unauth` 退出 1 并输出登录提示；`FAKE_MODELS=hang` 一直挂起 |
 | 失败信封 | `status:"ERROR"` 或带 `error`、空 `response`、非法 JSON、空输出，均退出 0 |
 | 非 0 退出 | 1、2、70、139 |
@@ -301,6 +305,8 @@ duration_seconds, num_turns, usage{...}, finished_reason`）**[已验证字段�
   以及追加前缀后 native 参数护栏仍生效。
 - 产物：7 个文件齐全且权限 0600、目录 0700；已有产物名/符号链接/非空开放权限目录被拒；`exit.code` 完整。
 - 预检：未登录/挂起/agy 缺失 → 69/69/127 且**未**执行 `agy -p`（假 agy 的调用记录里没有 `-p=`）。
+- CPU 优先级测试应确认预检保留继承的 niceness，任务进程采用 `max(10, 继承值)`，覆盖继承值大于 10 的情况。
+  `setpriority` 失败时，wrapper 的 stderr 只出现一条相关警告，`stderr.log`、argv、其他产物和 agy 的非零退出码保持不变。
 - 判定：失败信封（含自动拒绝时的 `SUCCESS` 和空响应）退出 70 并写 `turn.failed`，成功信封退出 0 并写
   `turn.completed` 和非空 `last.txt`。允许用 `AGYE_OK_STATUS` 覆盖默认成功状态。agy 的 1、2、3 原样透传，139 映射到 70。
 - 信号：HUP/INT/QUIT/TERM → 129/130/131/143（预检阶段同样）；顽固子进程与孙进程 2 秒后被一起杀掉记 137（预检阶段同样）；连续 TERM；
@@ -308,6 +314,8 @@ duration_seconds, num_turns, usage{...}, finished_reason`）**[已验证字段�
 - 默认值优先级（CLI > 环境 > 文件）、`AGYE_*` 未知键警告。
 - `tests/plugin.pl`：校验 `.claude-plugin` 下仅有 `plugin.json` 与 `marketplace.json`，名称合法，无 `version`，
   无个人姓名/邮箱/本机路径。
+  brief 模板须保留 CPU 密集型任务的限制，最多两个进程并发，每次运行都用不超过 120 秒的 `timeout`。
+  模板中任何位置都不得出现 `nice -n`。
 
 ## 12. 第 6 步（登录后）实测记录
 

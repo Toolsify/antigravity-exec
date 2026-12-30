@@ -45,6 +45,8 @@ In Claude Code, invoke either command with a task.
 
 Use `--sandbox ws` when a one-shot task needs edits. The wrapper defaults to `--sandbox ro` and a `45m` timeout.
 
+`agye` lowers the CPU priority of the `agy` task by raising its niceness to 10 if it is below 10. Commands run by `agy` inherit that value. The wrapper, guardian, and `agy models` precheck keep their priority. If the adjustment fails, `agye` warns once on stderr and continues.
+
 ## Pipeline skills
 
 ```text

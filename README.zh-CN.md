@@ -45,6 +45,8 @@ printf '%s\n' 'Review the retry logic' | bin/agye --sandbox ro
 
 单次任务需要改动时，指定 `--sandbox ws`。封装默认采用 `--sandbox ro`，超时为 `45m`。
 
+如果 `agy` 任务进程继承的 niceness 低于 10，`agye` 会将其调至 10 以降低 CPU 优先级。`agy` 运行的命令继承该值。封装、guardian 和 `agy models` 预检的优先级保持不变。调整失败时，`agye` 在标准错误输出一条警告后继续运行。
+
 ## 流水线技能
 
 ```text

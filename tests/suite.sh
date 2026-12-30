@@ -93,6 +93,11 @@ printf 'agye: out-dir: %s\nagye: exit 0; last: %s/last.txt\n' "$out" "$out" >"$e
 cmp "$expected" "$stderr" && test ! -s "$stdout" || fail 'unexpected non-TTY success summary'
 pass 'default run prechecks login, uses ro and 45m, and writes an exact success envelope and event'
 
+inherited_nice=$(/usr/bin/perl -e 'print getpriority(0, 0)')
+test "$(cat "$fake/models.nice")" -eq "$inherited_nice" || fail 'login precheck changed niceness'
+test "$(cat "$fake/nice")" -eq "$((inherited_nice < 10 ? 10 : inherited_nice))" || fail 'wrong task niceness'
+pass 'only the task raises niceness to at least 10'
+
 cp "$out/cmd.txt" "$expected"
 printf '%s\n' --add-dir x --agent=name --log-file '' - -x >>"$expected"
 new_run
@@ -101,6 +106,46 @@ status_is 0 run --dry-run task -- --add-dir x --agent=name --log-file '' - -x
 cmp "$expected" "$stdout" && test ! -s "$stderr" || fail 'dry-run changed allowed native argv'
 test ! -e "$out" && test "$(call_count)" -eq "$before" || fail 'dry-run created artifacts or invoked agy'
 pass 'dry-run preserves native option order, an empty value, a lone dash and an unmanaged short option'
+
+# Model niceness across fork and exec even when the test runner cannot change its own priority.
+cat >'TestPriority.pm' <<'MOCK'
+package TestPriority;
+use Errno qw(EPERM);
+BEGIN {
+    *CORE::GLOBAL::getpriority = sub { $ENV{FAKE_NICE} };
+    *CORE::GLOBAL::setpriority = sub {
+        if ($ENV{FAKE_DENY_PRIORITY}) {
+            $! = EPERM;
+            return 0;
+        }
+        $ENV{FAKE_NICE} = $_[2];
+        return 1;
+    };
+}
+1;
+MOCK
+for initial in -1 10 15; do
+    new_run
+    (PERL5LIB="$HOME/work" PERL5OPT=-MTestPriority FAKE_NICE=$initial FAKE_DENY_PRIORITY=$((initial >= 10)) run task)
+    verify_run 0
+    test "$(cat "$fake/models.nice")" -eq "$initial" || fail "precheck changed inherited niceness $initial"
+    test "$(cat "$fake/nice")" -eq "$((initial < 10 ? 10 : initial))" || fail "wrong task niceness for $initial"
+    if grep -q '^agye: cannot lower agy priority:' "$stderr"; then fail "unexpected priority warning for $initial"; fi
+done
+pass 'a valid niceness of -1 becomes 10 and inherited values of 10 and 15 are left alone'
+
+new_run
+(PERL5LIB="$HOME/work" PERL5OPT=-MTestPriority FAKE_NICE=0 FAKE_DENY_PRIORITY=1 FAKE_EXIT=7 status_is 7 run task)
+args_are task 45m plan '' ''
+verify_run 7 exit 7
+test "$(grep -c '^agye: cannot lower agy priority:' "$stderr")" -eq 1 &&
+    grep -q '^agye: cannot lower agy priority: setpriority: .' "$stderr" || fail 'expected one setpriority warning'
+printf 'fake model list\nfake diagnostic\n' >"$expected"
+cmp "$expected" "$out/stderr.log" || fail 'setpriority failure changed stderr.log'
+cmp "$fake/result" "$out/result.json" || fail 'setpriority failure changed result.json'
+printf 'fake answer\n' >"$expected"
+cmp "$expected" "$out/last.txt" || fail 'setpriority failure changed last.txt'
+pass 'setpriority failure warns once on wrapper stderr and preserves argv, artifacts and exit 7'
 
 new_run
 run -m gemini-example -e unlisted --sandbox ws --timeout 1h30m task -- --add-dir 'native path' --agent=name
